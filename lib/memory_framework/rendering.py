@@ -11,6 +11,7 @@ from .annotations import (
     fresh_task_label,
     load_annotation_snapshot,
 )
+from .config import render_write_confirmation_rule, resolve_write_confirmation
 from .errors import ValidationError
 from .models import CoverageIssue, MemoryRecord, TaskType
 from .parsing import load_task_types
@@ -40,7 +41,7 @@ AUTHORITY_BEHAVIOR = {
 }
 
 
-def _read_instruction(workspace: Workspace, name: str) -> str:
+def _read_instruction(workspace: Workspace, name: str, *, include_local: bool = True) -> str:
     path = workspace.instructions_dir / name
     try:
         value = path.read_text(encoding="utf-8").strip()
@@ -48,8 +49,11 @@ def _read_instruction(workspace: Workspace, name: str) -> str:
         raise ValidationError(f"cannot read instruction file {path}: {exc}") from exc
     if not value:
         raise ValidationError(f"instruction file is empty: {path}")
-    return value.replace("{{FRAMEWORK_ROOT}}", str(workspace.framework_root)).replace(
-        "{{WORKSPACE_ROOT}}", str(workspace.root)
+    write_mode = str(resolve_write_confirmation(workspace, include_local=include_local)["write_confirmation"])
+    return (
+        value.replace("{{FRAMEWORK_ROOT}}", str(workspace.framework_root))
+        .replace("{{WORKSPACE_ROOT}}", str(workspace.root))
+        .replace("{{WRITE_CONFIRMATION_RULE}}", render_write_confirmation_rule(write_mode))
     )
 
 
@@ -217,8 +221,8 @@ def render_task_view(
     loaded_markdown, _ = _render_loaded(loaded)
     lazy_markdown = _render_lazy(lazy)
     parts = [
-        _read_instruction(workspace, "common.md"),
-        _read_instruction(workspace, "normal.md"),
+        _read_instruction(workspace, "common.md", include_local=include_local),
+        _read_instruction(workspace, "normal.md", include_local=include_local),
         "# Active task type\n\n" + task.description_markdown().strip(),
         "# Materialized memory\n\n"
         + (_record_loader_hint(workspace.framework_root / "scripts" / "load.py", include_local=include_local, workspace_root=workspace.root) if loaded else "")
@@ -306,6 +310,7 @@ def _task_view_source_state(
             for name in ("common.md", "normal.md")
         },
         "include_local": include_local,
+        "write_confirmation": resolve_write_confirmation(workspace, include_local=include_local)["write_confirmation"],
         "records": selected,
         "matrices": selected_matrices,
     }
@@ -450,6 +455,7 @@ def render_auto_view(
     workspace.ensure_private_runtime_directory(target.parent)
     atomic_write_text(target, content, mode=0o600)
     if write_manifest:
+        write_mode = resolve_write_confirmation(workspace, include_local=True)["write_confirmation"]
         atomic_write_json(
             target.with_name("manifest.json"),
             {
@@ -457,6 +463,7 @@ def render_auto_view(
                 "kind": "auto-view",
                 "output": target.name,
                 "content_sha256": sha256_bytes(content.encode("utf-8")),
+                "write_confirmation": write_mode,
                 "task_manifest": {
                     task_id: task.content_hash for task_id, task in sorted(standard.items())
                 },

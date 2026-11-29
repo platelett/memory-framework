@@ -1,6 +1,13 @@
 """Client-neutral workspace memory framework."""
 
 from .annotations import CoverageIssue, coverage_issues, validate_annotations
+from .config import (
+    WRITE_CONFIRMATION_MODES,
+    render_write_confirmation_rule,
+    resolve_write_confirmation,
+    set_write_confirmation,
+    unset_write_confirmation,
+)
 from .errors import MemoryFrameworkError, PublicationError, ValidationError
 from .models import MemoryRecord, RecordCategory, TaskType
 from .parsing import (
@@ -34,7 +41,12 @@ __all__ = [
     "TaskType",
     "ValidationError",
     "Workspace",
+    "WRITE_CONFIRMATION_MODES",
     "coverage_issues",
+    "render_write_confirmation_rule",
+    "resolve_write_confirmation",
+    "set_write_confirmation",
+    "unset_write_confirmation",
     "build_snapshot_plan",
     "load_records",
     "load_categories",

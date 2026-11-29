@@ -19,6 +19,7 @@ instructions/normal.md
 instructions/snapshot.md
 lib/memory_framework/__init__.py
 lib/memory_framework/annotations.py
+lib/memory_framework/config.py
 lib/memory_framework/errors.py
 lib/memory_framework/models.py
 lib/memory_framework/migrations.py

@@ -10,6 +10,13 @@ from pathlib import Path
 FRAMEWORK_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(FRAMEWORK_ROOT / "lib"))
 
+from memory_framework.config import (  # noqa: E402
+    WRITE_CONFIRMATION_KEY,
+    WRITE_CONFIRMATION_MODES,
+    resolve_write_confirmation,
+    set_write_confirmation,
+    unset_write_confirmation,
+)
 from memory_framework.errors import MemoryFrameworkError  # noqa: E402
 from memory_framework.relabel import apply_relabel, prepare_relabel  # noqa: E402
 from memory_framework.rendering import render_task_view  # noqa: E402
@@ -59,6 +66,18 @@ def build_parser() -> argparse.ArgumentParser:
         help="validate and publish labels only for records listed in a submission",
     )
     submit.add_argument("submission", type=Path)
+
+    config_cmd = commands.add_parser("config", help="inspect or update workspace memory configuration")
+    config_commands = config_cmd.add_subparsers(dest="config_command", required=True)
+    cfg_get = config_commands.add_parser("get", help="show effective workspace memory configuration")
+    cfg_get.add_argument("--exclude-local", action="store_true")
+    cfg_set = config_commands.add_parser("set", help="set a workspace memory configuration option")
+    cfg_set.add_argument("key", choices=(WRITE_CONFIRMATION_KEY,))
+    cfg_set.add_argument("value", choices=WRITE_CONFIRMATION_MODES)
+    cfg_set.add_argument("--local", action="store_true", help="write to gitignored .memory/config.local.json")
+    cfg_unset = config_commands.add_parser("unset", help="remove a workspace memory configuration override")
+    cfg_unset.add_argument("key", choices=(WRITE_CONFIRMATION_KEY,))
+    cfg_unset.add_argument("--local", action="store_true", help="clear from gitignored .memory/config.local.json")
     return parser
 
 
@@ -101,6 +120,15 @@ def main(argv: list[str] | None = None) -> int:
                 print(json.dumps(result, ensure_ascii=False, indent=2, sort_keys=True))
         elif args.command == "records":
             result = migrate_record_ids(workspace, args.plan)
+            print(json.dumps(result, ensure_ascii=False, indent=2, sort_keys=True))
+        elif args.command == "config":
+            sharing = "local" if getattr(args, "local", False) else "shared"
+            if args.config_command == "get":
+                result = resolve_write_confirmation(workspace, include_local=not args.exclude_local)
+            elif args.config_command == "set":
+                result = set_write_confirmation(workspace, args.value, sharing=sharing)
+            else:
+                result = unset_write_confirmation(workspace, sharing=sharing)
             print(json.dumps(result, ensure_ascii=False, indent=2, sort_keys=True))
         else:
             result = submit_incremental_update(workspace, args.submission)

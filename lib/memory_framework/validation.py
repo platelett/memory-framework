@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from .annotations import coverage_issues, load_annotation_snapshot
+from .config import resolve_write_confirmation
 from .errors import ValidationError
 from .parsing import load_categories
 from .workspace import Workspace
@@ -8,6 +9,7 @@ from .workspace import Workspace
 
 def validate_workspace(workspace: Workspace, *, require_complete: bool = True) -> dict[str, object]:
     workspace.assert_compatible()
+    config = resolve_write_confirmation(workspace, include_local=True)
     categories = load_categories(workspace.categories_dir)
     records, tasks, matrices = load_annotation_snapshot(workspace)
     for name in ("normal.md", "auto.md", "snapshot.md"):
@@ -21,6 +23,7 @@ def validate_workspace(workspace: Workspace, *, require_complete: bool = True) -
     return {
         "protocol": workspace.bank_manifest["protocol"],
         "framework_release": workspace.framework_manifest["release"],
+        "write_confirmation": config["write_confirmation"],
         "categories": len(categories),
         "records": len(records),
         "tasks": len(tasks),

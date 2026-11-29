@@ -19,6 +19,7 @@ FRAMEWORK_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_BANK_GITIGNORE = """# Machine-local knowledge and annotations
 /records/policy/local/
 /annotations/matrix.local.json
+/config.local.json
 
 # Generated views, client profiles, and runtime state
 /generated/
@@ -93,6 +94,13 @@ class Workspace:
             return self.annotations_dir / "matrix.json"
         if sharing == "local":
             return self.annotations_dir / "matrix.local.json"
+        raise ValidationError(f"unknown sharing scope: {sharing}")
+
+    def config_path(self, sharing: str) -> Path:
+        if sharing == "shared":
+            return self.memory_dir / "config.json"
+        if sharing == "local":
+            return self.memory_dir / "config.local.json"
         raise ValidationError(f"unknown sharing scope: {sharing}")
 
     @property

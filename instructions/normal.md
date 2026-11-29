@@ -1,8 +1,6 @@
 # Workspace memory operating rules
 
-Memory prose may change only after showing the exact proposed change and destination to the
-user and receiving confirmation, unless the user explicitly delegates prose and granularity
-judgment for one bounded maintenance batch. Pure annotation changes need no confirmation.
+{{WRITE_CONFIRMATION_RULE}}
 Adding or changing a record in the active task uses one explicit `update submit`; unrelated
 task annotations remain pending until that task's next launch preflight. A task session starts
 only after its relevant annotations are fresh; pending bodies are never injected as a fallback.

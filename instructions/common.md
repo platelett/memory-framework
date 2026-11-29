@@ -4,8 +4,9 @@ After completing substantive work, assess whether the work produced a durable, e
 fact, decision, procedure, failure lesson, or scoped search prior that would materially improve a
 future decision, action, experiment order, or avoidable error. When it did, proactively initiate
 the memory-maintenance workflow instead of waiting for the user to request it: read the
-maintain-memory skill, check existing records, and propose the exact useful change and destination
-under that skill's confirmation rules. Do not silently write memory.
+maintain-memory skill, check existing records, and apply or propose the exact useful change and
+destination under the workspace's active write confirmation policy and that skill's confirmation
+rules. Do not silently write memory.
 
 Universality is not a memory qualification gate. Retain a non-universal method when evidence makes
 it a useful first candidate, but store it only at the strength the evidence supports. Distinguish

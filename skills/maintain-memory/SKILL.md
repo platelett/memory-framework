@@ -88,11 +88,24 @@ one source above another.
    existing semantic record so every distinct actionable detail survives, contradictions are
    resolved, and obsolete claims are corrected at their source. Keep separate files whenever the
    knowledge has a different retrieval, annotation, maintenance, or invalidation boundary.
-3. Before editing, show the user the exact proposed prose and destination path. Wait for explicit
-   confirmation. Annotation-only changes are always exempt. A user may also explicitly delegate
-   prose and granularity judgment for one bounded maintenance batch; that delegation is the batch
-   confirmation, so record its scope and apply the full granularity review without interrupting for
-   per-record approval. Never infer or generalize this exception from an ordinary action request.
+3. Follow the workspace's active `write_confirmation` policy (shown in the rendered operating
+   rules or via `python3 .../scripts/memory.py --workspace <root> config get`):
+   - `confirm` (default): Before editing, show the user the exact proposed prose and destination
+     path and wait for explicit confirmation. A user may also explicitly delegate prose and
+     granularity judgment for one bounded maintenance batch; that delegation is the batch
+     confirmation, so record its scope and apply the full granularity review without interrupting
+     for per-record approval. Never infer or generalize this exception from an ordinary action
+     request.
+   - `confirm-structural`: Routine evidence-backed additions and edits to Reference and Playbook
+     records may proceed directly after applying the full semantic granularity review (report
+     changed paths and key deltas afterward). Policy changes, record deletions, category or
+     task-type changes, and record ID migrations still require showing the exact proposal and
+     receiving explicit confirmation first.
+   - `auto`: Evidence-backed durable memory updates may proceed directly without pre-write
+     confirmation; still apply the full semantic granularity review, honor `FROZEN`/snapshot
+     read-only boundaries, and report changed paths and key deltas afterward so memory is never
+     written silently.
+   - Annotation-only changes are always exempt across all modes.
 4. After confirmation, create or edit the Markdown record directly. Use strict TOML frontmatter
    with exactly these fields:
 

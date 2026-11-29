@@ -17,6 +17,7 @@ manage categories, manage task types, maintain records, manage record-bound tool
 annotations here without a second launch. Read the matching authoritative skill and its one
 relevant support file in full before acting. Re-read them after compaction whenever their detailed
 procedure is no longer present. Follow their confirmation and validation rules exactly.
+{{WRITE_CONFIRMATION_RULE}}
 
 Auto is the universal routing and memory-administration option in the client task selector and
 initially has no memory record bodies. Do not open records merely to choose a domain task, but
