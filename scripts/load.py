@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Read full memory records by exact load_when or a stable short ID."""
+"""Read full memory records by exact load_when, full dotted record ID, or stable short ID."""
 from __future__ import annotations
 
 import argparse
@@ -61,7 +61,11 @@ def load_matches(
         if not isinstance(record_id, str) or not record_id:
             raise ValueError(f"{path}: missing record ID")
         key = record_key(record_id)
-        matched = (key == short_id or record_id == alias_target) if short_id is not None else (metadata.get("load_when") == condition or record_id in condition_targets)
+        matched = (
+            (key == short_id or record_id == short_id or record_id == alias_target)
+            if short_id is not None
+            else (metadata.get("load_when") == condition or record_id in condition_targets)
+        )
         if matched:
             matches.append(
                 f"Short ID: {key}\n"
@@ -69,10 +73,13 @@ def load_matches(
                 f"Content SHA-256: {hashlib.sha256(raw).hexdigest()}\n\n{source.rstrip()}"
             )
     if short_id is not None and len(matches) > 1:
-        raise ValueError(f"short record ID collision {short_id}; refusing ambiguous lookup")
+        raise ValueError(f"record ID collision {short_id}; refusing ambiguous lookup")
     if not matches:
         if short_id is not None:
-            raise ValueError(f"no record matches short ID {short_id!r}; use the complete key from its heading")
+            raise ValueError(
+                f"no record matches ID {short_id!r}; pass either its full dotted record ID "
+                f"or the 12-char short ID from its heading"
+            )
         raise ValueError(
             "no records match this exact load_when; copy the complete condition from "
             "the current catalog (without its bullet), including punctuation"
@@ -84,7 +91,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("condition", nargs="?", help="exact load_when text")
     parser.add_argument("--stdin", action="store_true", help="read the condition from stdin")
-    parser.add_argument("--id", dest="short_id", help="stable short ID from a loaded record heading")
+    parser.add_argument("--id", dest="short_id", help="full dotted record ID or 12-char stable short ID")
     parser.add_argument("--workspace", type=Path, help="data workspace root")
     parser.add_argument("--exclude-local", action="store_true")
     args = parser.parse_args(argv)
