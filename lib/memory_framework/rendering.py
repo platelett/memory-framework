@@ -270,6 +270,23 @@ def render_task_view(
             target=target,
         )
         atomic_write_json(manifest_path, manifest, mode=0o600)
+    should_log_render = output_path is None
+    if not should_log_render and output_path is not None:
+        try:
+            output_path.resolve().relative_to(workspace.generated_dir.resolve())
+            should_log_render = True
+        except ValueError:
+            should_log_render = False
+    if should_log_render:
+        from .stats import record_render_event
+
+        record_render_event(
+            workspace,
+            task.id,
+            loaded_ids=[r.id for r in loaded],
+            lazy_ids=[r.id for r in lazy],
+            metrics=metrics,
+        )
     return {
         "task": task,
         "content": content,

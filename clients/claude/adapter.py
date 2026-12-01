@@ -269,6 +269,7 @@ class ClaudeAdapter:
                 self._remove_registration(registry, value, force=False)
 
     def build_task_prompt(self, task_id: str, *, session_note: str = "") -> Path:
+        self._last_task_id = task_id
         standard = load_task_types(self.workspace.tasks_dir)
         resolve_task(task_id, standard)
         output = self._new_launch_path()
@@ -431,8 +432,12 @@ class ClaudeAdapter:
             *arguments,
         ]
         environment = os.environ.copy()
+        environment["MEMORY_CLIENT"] = "claude"
         environment["MEMORY_WORKSPACE"] = str(self.workspace.root)
         environment["MEMORY_FRAMEWORK_ROOT"] = str(self.workspace.framework_root)
+        if getattr(self, "_last_task_id", None):
+            environment["MEMORY_TASK"] = str(self._last_task_id)
+        environment.setdefault("MEMORY_SESSION_ID", uuid.uuid4().hex[:16])
         if handoff_contract is None:
             environment.pop("MEMORY_FRAMEWORK_HANDOFF", None)
         else:

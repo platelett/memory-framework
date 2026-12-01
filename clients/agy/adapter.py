@@ -8,6 +8,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import uuid
 from pathlib import Path
 
 from claude.adapter import ClaudeAdapter
@@ -249,8 +250,12 @@ class AgyAdapter(ClaudeAdapter):
             raise MemoryFrameworkError(f"cannot prepare Antigravity agent: {exc}") from exc
         environment = os.environ.copy()
         environment["MEMORY_AGY_ACTIVE"] = "1"
+        environment["MEMORY_CLIENT"] = "agy"
         environment["MEMORY_WORKSPACE"] = str(self.workspace.root)
         environment["MEMORY_FRAMEWORK_ROOT"] = str(self.workspace.framework_root)
+        if getattr(self, "_last_task_id", None):
+            environment["MEMORY_TASK"] = str(self._last_task_id)
+        environment.setdefault("MEMORY_SESSION_ID", uuid.uuid4().hex[:16])
         if handoff_contract is None:
             environment.pop("MEMORY_FRAMEWORK_HANDOFF", None)
         else:

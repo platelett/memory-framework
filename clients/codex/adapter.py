@@ -319,6 +319,7 @@ class CodexAdapter:
             self._remove_registration(registry, value, force=True)
 
     def build_task_profile(self, task_id: str, *, session_note: str = "") -> tuple[str, Path]:
+        self._last_task_id = task_id
         standard = load_task_types(self.workspace.tasks_dir)
         resolve_task(task_id, standard)
         launch_id = uuid.uuid4().hex
@@ -397,8 +398,12 @@ class CodexAdapter:
             "-",
         ]
         environment = os.environ.copy()
+        environment["MEMORY_CLIENT"] = "codex"
         environment["MEMORY_WORKSPACE"] = str(self.workspace.root)
         environment["MEMORY_FRAMEWORK_ROOT"] = str(self.workspace.framework_root)
+        if getattr(self, "_last_task_id", None):
+            environment["MEMORY_TASK"] = str(self._last_task_id)
+        environment.setdefault("MEMORY_SESSION_ID", uuid.uuid4().hex[:16])
         environment.pop("MEMORY_FRAMEWORK_HANDOFF", None)
         try:
             with log_path.open("w", encoding="utf-8") as log:
@@ -599,8 +604,12 @@ class CodexAdapter:
         command = [self.executable, "--profile", profile_name, *arguments]
         executable = self.executable
         environment = os.environ.copy()
+        environment["MEMORY_CLIENT"] = "codex"
         environment["MEMORY_WORKSPACE"] = str(self.workspace.root)
         environment["MEMORY_FRAMEWORK_ROOT"] = str(self.workspace.framework_root)
+        if getattr(self, "_last_task_id", None):
+            environment["MEMORY_TASK"] = str(self._last_task_id)
+        environment.setdefault("MEMORY_SESSION_ID", uuid.uuid4().hex[:16])
         environment.pop("MEMORY_FRAMEWORK_HANDOFF", None)
         os.chdir(self.launch_cwd)
         try:

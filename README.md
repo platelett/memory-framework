@@ -78,6 +78,7 @@ python3 scripts/load.py --id SHORT_ID
 python3 scripts/memory.py update submit "$MEMORY_WORKSPACE/.memory/generated/updates/<id>/submission.json"
 python3 scripts/memory.py relabel prepare --scope pending --sharing shared
 python3 scripts/memory.py relabel apply "$MEMORY_WORKSPACE/.memory/generated/relabel/<id>/proposal.json"
+python3 scripts/memory.py stats --task all-lazy # summarize passive load/reload/render telemetry
 python3 tools/adherence_acceptance.py # real-model Policy behavior check
 
 bin/memory-codex                 # select a Memory task, then start Codex

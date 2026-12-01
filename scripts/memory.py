@@ -21,6 +21,7 @@ from memory_framework.errors import MemoryFrameworkError  # noqa: E402
 from memory_framework.relabel import apply_relabel, prepare_relabel  # noqa: E402
 from memory_framework.rendering import render_task_view  # noqa: E402
 from memory_framework.migrations import migrate_record_ids
+from memory_framework.stats import reset_usage_stats, summarize_usage_stats  # noqa: E402
 from memory_framework.updates import submit_incremental_update  # noqa: E402
 from memory_framework.validation import validate_workspace  # noqa: E402
 from memory_framework.workspace import Workspace, discover_workspace, initialize_bank  # noqa: E402
@@ -78,6 +79,13 @@ def build_parser() -> argparse.ArgumentParser:
     cfg_unset = config_commands.add_parser("unset", help="remove a workspace memory configuration override")
     cfg_unset.add_argument("key", choices=(WRITE_CONFIRMATION_KEY,))
     cfg_unset.add_argument("--local", action="store_true", help="clear from gitignored .memory/config.local.json")
+
+    stats_cmd = commands.add_parser("stats", help="summarize passive memory load/reload/render usage statistics")
+    stats_cmd.add_argument("--task", default=None, help="filter/annotate dispositions for a standard or built-in task id")
+    stats_cmd.add_argument("--since-days", type=float, default=None, help="restrict summary to events within the last N days")
+    stats_cmd.add_argument("--promote-threshold", type=int, default=3, help="load count threshold to flag lazy records for eager promotion")
+    stats_cmd.add_argument("--exclude-local", action="store_true")
+    stats_cmd.add_argument("--reset", action="store_true", help="clear local usage telemetry log (.memory/state/usage.jsonl)")
     return parser
 
 
@@ -129,6 +137,18 @@ def main(argv: list[str] | None = None) -> int:
                 result = set_write_confirmation(workspace, args.value, sharing=sharing)
             else:
                 result = unset_write_confirmation(workspace, sharing=sharing)
+            print(json.dumps(result, ensure_ascii=False, indent=2, sort_keys=True))
+        elif args.command == "stats":
+            if args.reset:
+                result = reset_usage_stats(workspace)
+            else:
+                result = summarize_usage_stats(
+                    workspace,
+                    task_id=args.task,
+                    since_days=args.since_days,
+                    promote_threshold=args.promote_threshold,
+                    include_local=not args.exclude_local,
+                )
             print(json.dumps(result, ensure_ascii=False, indent=2, sort_keys=True))
         else:
             result = submit_incremental_update(workspace, args.submission)
