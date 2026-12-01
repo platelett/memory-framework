@@ -12,7 +12,7 @@ from memory_framework.rendering import (
     _check_record_keys, _lazy_loader_hint, _record_key, _record_loader_hint,
     _render_lazy, _render_loaded,
 )
-from memory_framework.snapshot import build_snapshot_plan, write_snapshot_reader
+from memory_framework.snapshot import build_snapshot_plan, validate_snapshot_target, write_snapshot_reader
 from memory_framework.workspace import Workspace
 
 
@@ -40,6 +40,7 @@ def export_snapshot(
     include_local: bool = False,
 ) -> Path:
     target = Path(output_dir).expanduser().resolve()
+    validate_snapshot_target(workspace, target)
     if target.exists():
         raise ValidationError(f"snapshot target already exists: {target}")
     target.parent.mkdir(parents=True, exist_ok=True)

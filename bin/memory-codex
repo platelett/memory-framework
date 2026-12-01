@@ -8,12 +8,18 @@ import uuid
 from dataclasses import dataclass
 from pathlib import Path
 
+sys.dont_write_bytecode = True
+
 
 FRAMEWORK_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(FRAMEWORK_ROOT / "lib"))
 sys.path.insert(0, str(FRAMEWORK_ROOT / "clients"))
 
-from base import prepare_session_workspace, validate_session_mode_flags  # noqa: E402
+from base import (  # noqa: E402
+    prepare_session_workspace,
+    reject_misplaced_memory_flags,
+    validate_session_mode_flags,
+)
 from codex.adapter import CodexAdapter, load_handoff  # noqa: E402
 from codex.snapshot import export_snapshot  # noqa: E402
 from memory_framework.errors import MemoryFrameworkError, ValidationError  # noqa: E402
@@ -91,6 +97,9 @@ def _parse_memory_arguments(argv: list[str]) -> MemoryArguments:
             break
         if argument == "--raw":
             raw = True
+            if session_mode is None and not any((auto, task, list_tasks, snapshot, include_local)):
+                remaining.extend(argv[index + 1 :])
+                break
         elif argument == "--auto":
             auto = True
         elif argument == "--list":
@@ -98,6 +107,8 @@ def _parse_memory_arguments(argv: list[str]) -> MemoryArguments:
         elif argument == "--include-local":
             include_local = True
         elif argument in {"--mode", "--memory-mode"} or argument.startswith(("--mode=", "--memory-mode=")):
+            if session_mode is not None:
+                raise ValidationError("duplicate --mode/--memory-mode option")
             if "=" in argument:
                 raw_mode = argument.split("=", 1)[1]
             else:
@@ -105,7 +116,7 @@ def _parse_memory_arguments(argv: list[str]) -> MemoryArguments:
                 if index >= len(argv):
                     raise ValidationError(f"{argument} requires a session mode (mainline, readonly, or worktree[=ID])")
                 raw_mode = argv[index]
-            session_mode = parse_session_mode(raw_mode)
+            session_mode = parse_session_mode(raw_mode, explicit=True)
         elif argument == "--task" or argument.startswith("--task="):
             if argument == "--task":
                 index += 1
@@ -452,12 +463,14 @@ def main(argv: list[str] | None = None) -> int:
             snapshot=memory.snapshot,
         )
         if memory.raw or (
-            not any((memory.auto, memory.task, memory.list_tasks, memory.snapshot, memory.session_mode))
+            not any((memory.auto, memory.task, memory.list_tasks, memory.snapshot))
+            and (memory.session_mode is None or memory.session_mode.is_readonly)
             and _is_utility(memory.remaining)
         ):
             _exec_passthrough(memory.remaining)
             return 0
 
+        reject_misplaced_memory_flags(memory.remaining, value_options=GLOBAL_VALUE_OPTIONS)
         os.umask(0o077)
         workspace, resolved_mode, worktree_meta, main_ws_root = prepare_session_workspace(
             effective_mode,
@@ -476,7 +489,6 @@ def main(argv: list[str] | None = None) -> int:
             main_workspace_root=main_ws_root,
         )
         adapter.validate_launch_arguments(memory.remaining)
-        adapter.cleanup_registrations()
         if memory.list_tasks:
             if memory.remaining:
                 raise ValidationError(f"unexpected arguments for --list: {' '.join(memory.remaining)}")
@@ -490,6 +502,7 @@ def main(argv: list[str] | None = None) -> int:
             task_id, output = memory.snapshot
             print(export_snapshot(workspace, task_id, output, include_local=memory.include_local))
             return 0
+        adapter.cleanup_registrations()
         if memory.task:
             _run_selected_task(adapter, memory.task, memory.remaining)
             return 0

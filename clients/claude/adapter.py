@@ -25,7 +25,13 @@ from memory_framework.parsing import load_task_types
 from memory_framework.preflight import ANNOTATION_CLASSIFIER_INSTRUCTIONS, ensure_task_annotations
 from memory_framework.rendering import render_auto_view, render_task_view
 from memory_framework.tasking import BUILT_IN_TASKS, resolve_task
-from memory_framework.workspace import Workspace, atomic_write_json, atomic_write_text
+from memory_framework.workspace import (
+    Workspace,
+    atomic_write_json,
+    atomic_write_text,
+    ensure_external_private_directory,
+    external_readonly_runtime_root,
+)
 
 
 PREFERENCES_VERSION = 1
@@ -63,9 +69,9 @@ class ClaudeAdapter:
         if isinstance(session_mode, SessionMode):
             self.session_mode = session_mode
         elif session_mode is not None:
-            self.session_mode = parse_session_mode(session_mode)
+            self.session_mode = parse_session_mode(session_mode, explicit=True)
         else:
-            self.session_mode = active_session_mode()
+            self.session_mode = workspace.session_mode
         self.worktree_meta = dict(worktree_meta or {})
         self.main_workspace_root = main_workspace_root
         self.executable = executable or os.environ.get("MEMORY_CLAUDE_BIN", "claude")
@@ -80,7 +86,17 @@ class ClaudeAdapter:
         self._leases: dict[Path, str] = {}
 
     @property
+    def _use_external_runtime(self) -> bool:
+        return self.session_mode.is_readonly or self.workspace.is_readonly
+
+    @property
+    def _external_root(self) -> Path:
+        return external_readonly_runtime_root(self.workspace.root)
+
+    @property
     def launches_dir(self) -> Path:
+        if self._use_external_runtime:
+            return self._external_root / "generated" / "clients" / self.client_id / "launches"
         return self.workspace.generated_dir / "clients" / self.client_id / "launches"
 
     @property
@@ -93,6 +109,8 @@ class ClaudeAdapter:
 
     @property
     def registrations_dir(self) -> Path:
+        if self._use_external_runtime:
+            return self._external_root / "state" / "clients" / self.client_id / "registrations"
         return self.workspace.state_dir / "clients" / self.client_id / "registrations"
 
     def available_tasks(self) -> dict[str, object]:
@@ -207,8 +225,9 @@ class ClaudeAdapter:
         return self.launches_dir / launch_id / "system-prompt.md"
 
     def _register_prompt(self, output: Path, *, allow_readonly: bool = False) -> None:
-        if allow_readonly and self.session_mode.is_readonly:
-            self.workspace.assert_not_frozen("build Claude Code prompt")
+        use_external = allow_readonly and self.session_mode.is_readonly
+        if use_external:
+            self.workspace.assert_compatible()
         else:
             self.workspace.assert_mutable("build Claude Code prompt")
         launch_id = output.parent.name
@@ -220,8 +239,12 @@ class ClaudeAdapter:
             raise ValidationError(
                 f"invalid Claude Code launch ID: {launch_id}"
             ) from exc
-        self.workspace.ensure_private_runtime_directory(output.parent)
-        self.workspace.ensure_private_runtime_directory(self.registrations_dir)
+        if use_external:
+            ensure_external_private_directory(output.parent)
+            ensure_external_private_directory(self.registrations_dir)
+        else:
+            self.workspace.ensure_private_runtime_directory(output.parent)
+            self.workspace.ensure_private_runtime_directory(self.registrations_dir)
         start_time = _process_start_time(os.getpid())
         if start_time is None:
             raise ValidationError("cannot determine wrapper process start time")

@@ -20,6 +20,7 @@ FRAMEWORK_ROOT = SCRIPT_PATH.parents[3]
 sys.path.insert(0, str(FRAMEWORK_ROOT / "lib"))
 sys.path.insert(0, str(FRAMEWORK_ROOT / "clients"))
 
+from agy.adapter import AgyAdapter  # noqa: E402
 from claude.adapter import ClaudeAdapter  # noqa: E402
 from codex.adapter import CodexAdapter  # noqa: E402
 from memory_framework.errors import MemoryFrameworkError  # noqa: E402
@@ -194,14 +195,14 @@ def _inspect_codex(workspace: Workspace) -> list[Lease]:
     return leases
 
 
-def _inspect_claude(workspace: Workspace) -> list[Lease]:
-    registrations = workspace.state_dir / "clients" / "claude" / "registrations"
-    launches = workspace.generated_dir / "clients" / "claude" / "launches"
+def _inspect_claude_family(workspace: Workspace, client_id: str) -> list[Lease]:
+    registrations = workspace.state_dir / "clients" / client_id / "registrations"
+    launches = workspace.generated_dir / "clients" / client_id / "launches"
     leases: list[Lease] = []
     for registry, value in _registry_values(registrations):
         launch_id = _launch_id(value, registry)
         if value.get("version") != 1 or value.get("uid") != os.getuid():
-            raise CleanupRefusal(f"unsupported or foreign Claude registry: {registry}")
+            raise CleanupRefusal(f"unsupported or foreign {client_id} registry: {registry}")
         generated = _direct_launch_directory(
             _absolute_path(value.get("generated"), "generated", registry),
             launches,
@@ -209,13 +210,13 @@ def _inspect_claude(workspace: Workspace) -> list[Lease]:
         )
         expected_generated = launches.resolve(strict=False) / launch_id
         if generated != expected_generated:
-            raise CleanupRefusal(f"Claude launch path does not match its registry: {registry}")
+            raise CleanupRefusal(f"{client_id} launch path does not match its registry: {registry}")
         prompt = _absolute_path(value.get("prompt"), "prompt", registry)
         if prompt != generated / "system-prompt.md":
-            raise CleanupRefusal(f"Claude prompt path does not match its registry: {registry}")
+            raise CleanupRefusal(f"{client_id} prompt path does not match its registry: {registry}")
         leases.append(
             Lease(
-                client="claude",
+                client=client_id,
                 registry=registry,
                 active=_is_active(value),
                 generated=generated,
@@ -226,12 +227,17 @@ def _inspect_claude(workspace: Workspace) -> list[Lease]:
 
 
 def _inspect_leases(workspace: Workspace) -> list[Lease]:
-    return [*_inspect_codex(workspace), *_inspect_claude(workspace)]
+    return [
+        *_inspect_codex(workspace),
+        *_inspect_claude_family(workspace, "claude"),
+        *_inspect_claude_family(workspace, "agy"),
+    ]
 
 
 def _remove_stale_leases(workspace: Workspace, leases: list[Lease]) -> None:
     CodexAdapter(workspace, launch_cwd=workspace.root).cleanup_registrations()
     ClaudeAdapter(workspace, launch_cwd=workspace.root).cleanup_registrations()
+    AgyAdapter(workspace, launch_cwd=workspace.root).cleanup_registrations()
     for lease in leases:
         if not lease.active and os.path.lexists(lease.registry):
             raise CleanupRefusal(
@@ -328,6 +334,7 @@ def _clean_artifacts(workspace: Workspace, *, dry_run: bool) -> CleanupReport:
         for directory in (
             workspace.state_dir / "clients" / "codex" / "registrations",
             workspace.state_dir / "clients" / "claude" / "registrations",
+            workspace.state_dir / "clients" / "agy" / "registrations",
         ):
             if directory.exists() and not any(directory.iterdir()):
                 directory.rmdir()

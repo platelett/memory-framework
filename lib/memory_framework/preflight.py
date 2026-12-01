@@ -38,7 +38,7 @@ def ensure_task_annotations(
     readonly: bool = False,
 ) -> None:
     """Own publication in the framework; leave semantic classification to the launching client."""
-    if readonly or active_session_mode().is_readonly:
+    if readonly or workspace.is_readonly:
         _, issues = relevant_task_issues(workspace, task_id)
         if issues:
             details = "\n".join(f"- {issue.describe()}" for issue in issues)

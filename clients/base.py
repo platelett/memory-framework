@@ -11,7 +11,6 @@ from typing import Protocol
 from memory_framework.errors import ValidationError
 from memory_framework.modes import SessionMode, active_session_mode
 from memory_framework.workspace import Workspace, discover_workspace
-from memory_framework.worktrees import ensure_practice_worktree, resolve_main_workspace
 
 
 class ClientAdapter(Protocol):
@@ -21,6 +20,7 @@ class ClientAdapter(Protocol):
 
 
 HANDOFF_VERSION = 2
+NATIVE_AGY_MODES = frozenset({"accept-edits", "auto", "plan"})
 
 
 def load_handoff(
@@ -133,12 +133,38 @@ def validate_session_mode_flags(
 ) -> SessionMode:
     if raw and explicit_mode is not None:
         raise ValidationError("--mode cannot be combined with --raw")
-    if (list_tasks or snapshot is not None) and explicit_mode is not None and explicit_mode.kind != "mainline":
-        raise ValidationError("--mode applies to client sessions, not --list or --snapshot")
+    if (list_tasks or snapshot is not None) and explicit_mode is not None and explicit_mode.is_worktree:
+        raise ValidationError("--mode worktree applies to client sessions, not --list or --snapshot")
     effective = explicit_mode if explicit_mode is not None else active_session_mode()
     if effective.is_readonly and auto and not (list_tasks or snapshot is not None or raw):
         raise ValidationError("--auto is not available in readonly mode; select --task TASK")
     return effective
+
+
+def reject_misplaced_memory_flags(
+    arguments: list[str],
+    *,
+    value_options: set[str],
+    allow_native_agy_modes: bool = False,
+) -> None:
+    index = 0
+    while index < len(arguments):
+        item = arguments[index]
+        if item == "--":
+            return
+        if item.startswith("-"):
+            name, equal, value = item.partition("=")
+            if name == "--memory-mode":
+                raise ValidationError("place --memory-mode before native client arguments")
+            if name == "--mode":
+                if not equal:
+                    value = arguments[index + 1] if index + 1 < len(arguments) else ""
+                if not allow_native_agy_modes or value not in NATIVE_AGY_MODES:
+                    raise ValidationError("place --mode before native client arguments")
+            if not equal and name in value_options:
+                index += 2
+                continue
+        index += 1
 
 
 def prepare_session_workspace(
@@ -149,17 +175,21 @@ def prepare_session_workspace(
     snapshot: tuple[str, str] | None = None,
 ) -> tuple[Workspace, SessionMode, dict[str, object], Path | None]:
     if list_tasks or snapshot is not None:
-        ws = Workspace(discover_workspace(), framework_root=framework_root)
-        return ws, SessionMode("mainline", None), {}, None
+        ro_mode = SessionMode("readonly", None) if session_mode.is_readonly else SessionMode("mainline", None)
+        ws = Workspace(discover_workspace(), framework_root=framework_root, session_mode=ro_mode)
+        return ws, ro_mode, {}, None
     if session_mode.is_worktree:
+        from memory_framework.worktrees import ensure_practice_worktree, resolve_main_workspace
+
         main_ws = resolve_main_workspace(None, framework_root=framework_root)
         wt_ws, meta = ensure_practice_worktree(main_ws, session_mode.worktree_id)
         resolved = SessionMode("worktree", str(meta["id"]))
+        wt_ws.session_mode = resolved
         print(
             f"Practice memory worktree: {meta['id']} ({meta['branch']}) -> {wt_ws.root}",
             file=sys.stderr,
             flush=True,
         )
         return wt_ws, resolved, meta, main_ws.root
-    ws = Workspace(discover_workspace(), framework_root=framework_root)
+    ws = Workspace(discover_workspace(), framework_root=framework_root, session_mode=session_mode)
     return ws, session_mode, {}, None

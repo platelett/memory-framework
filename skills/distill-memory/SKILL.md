@@ -13,16 +13,17 @@ Before writing or editing mainline records, also read `$MEMORY_FRAMEWORK_ROOT/sk
 
 ## Workflow
 
-### 1. Inventory active practice worktrees and inspect deltas
+### 1. Resolve the mainline workspace once and inspect deltas
 
-From the mainline workspace (or passing `--workspace <mainline-root>` explicitly), list all practice sandboxes and generate the zero-mutation inspection packet:
+Pin the absolute mainline workspace path explicitly before running any command (`MEMORY_WORKSPACE` points to the sandbox when invoked from inside a practice session, whereas `MEMORY_MAIN_WORKSPACE` names the mainline bank):
 
 ```bash
-python3 "$MEMORY_FRAMEWORK_ROOT/scripts/memory.py" worktree list
-python3 "$MEMORY_FRAMEWORK_ROOT/scripts/memory.py" worktree inspect --format markdown
+MAIN_WS="${MEMORY_MAIN_WORKSPACE:-$MEMORY_WORKSPACE}"
+python3 "$MEMORY_FRAMEWORK_ROOT/scripts/memory.py" --workspace "$MAIN_WS" worktree list
+python3 "$MEMORY_FRAMEWORK_ROOT/scripts/memory.py" --workspace "$MAIN_WS" worktree inspect --format markdown
 ```
 
-Use JSON output (`memory.py worktree inspect [id ...] --format json`) when many worktrees or large diffs need programmatic grouping. Pay special attention to `cross_worktree_record_overlaps` and `category_clusters`, which highlight records and categories touched independently by multiple practice runs.
+Use JSON output (`python3 "$MEMORY_FRAMEWORK_ROOT/scripts/memory.py" --workspace "$MAIN_WS" worktree inspect [id ...] --format json`) when many worktrees or large diffs need programmatic grouping. Pay special attention to `cross_worktree_record_overlaps`, `category_clusters`, and `mainline_diverged`, which highlight records and categories touched independently across practice runs or concurrently on mainline.
 
 ### 2. Audit evidence quality and filter noise
 
@@ -43,30 +44,30 @@ Organize surviving knowledge by root cause rather than appending per-run symptom
 
 ### 4. Publish into mainline under `write_confirmation`
 
-Check the mainline workspace's active confirmation policy before mutating mainline `.memory/`:
+Always pass `--workspace "$MAIN_WS"` explicitly on every `config`, `update submit`, `validate`, and `worktree` command so a shell with `MEMORY_WORKSPACE` pointing at a sandbox never reads or validates the wrong bank:
 
 ```bash
-python3 "$MEMORY_FRAMEWORK_ROOT/scripts/memory.py" config get
+python3 "$MEMORY_FRAMEWORK_ROOT/scripts/memory.py" --workspace "$MAIN_WS" config get
 ```
 
 - **`confirm`**: present the synthesized mainline record paths, key prose deltas, and any rejected/deferred worktree items to the user and wait for explicit approval before writing.
-- **`confirm-structural`**: routine evidence-backed additions and syntheses in `Reference` and `Playbook` may be written directly to mainline and published via one `memory.py update submit` call (report changed paths, synthesized sources, and rejected noise afterward). Any `Policy` change, record deletion, category/task-type change, or record-ID migration still requires explicit user approval before writing.
+- **`confirm-structural`**: routine evidence-backed additions and syntheses in `Reference` and `Playbook` may be written directly to `"$MAIN_WS/.memory/records/..."` and published via one `memory.py --workspace "$MAIN_WS" update submit` call (report changed paths, synthesized sources, and rejected noise afterward). Any `Policy` change, record deletion, category/task-type change, or record-ID migration still requires explicit user approval before writing.
 - **`auto`**: apply synthesized updates directly after full granularity and evidence review, then report all published paths and deltas clearly.
 
-Publish mainline record updates using a single submission JSON targeting the mainline workspace:
+Publish mainline record updates using an explicit mainline path:
 
 ```bash
-python3 "$MEMORY_FRAMEWORK_ROOT/scripts/memory.py" update submit \
-  .memory/generated/updates/<distill-id>/submission.json
-python3 "$MEMORY_FRAMEWORK_ROOT/scripts/memory.py" validate --allow-pending
+python3 "$MEMORY_FRAMEWORK_ROOT/scripts/memory.py" --workspace "$MAIN_WS" update submit \
+  "$MAIN_WS/.memory/generated/updates/<distill-id>/submission.json"
+python3 "$MEMORY_FRAMEWORK_ROOT/scripts/memory.py" --workspace "$MAIN_WS" validate --allow-pending
 ```
 
 ### 5. Clean up consumed practice worktrees
 
-Only after mainline publication succeeds (and after user confirmation when unmerged items are being intentionally discarded), remove consumed practice worktrees and their `mem/practice-<id>` branches:
+Verify that every intended synthesized record exists with its expected content under `"$MAIN_WS/.memory/records/"` and that `memory.py --workspace "$MAIN_WS" validate --allow-pending` succeeded before dropping any source worktree. Only after mainline publication is verified (and after user confirmation when unmerged items are being intentionally discarded), remove consumed practice worktrees and their `mem/practice-<id>` branches:
 
 ```bash
-python3 "$MEMORY_FRAMEWORK_ROOT/scripts/memory.py" worktree drop <id> [<id> ...] --force
+python3 "$MEMORY_FRAMEWORK_ROOT/scripts/memory.py" --workspace "$MAIN_WS" worktree drop <id> [<id> ...] --force
 ```
 
 Leave a practice worktree intact whenever unresolved candidates still await user review or follow-up hardware verification.

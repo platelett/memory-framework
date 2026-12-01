@@ -12,6 +12,18 @@ from .tasking import resolve_task
 from .workspace import Workspace, atomic_write_json
 
 
+def validate_snapshot_target(workspace: Workspace, target: Path) -> None:
+    resolved_target = target.expanduser().resolve(strict=False)
+    resolved_ws = workspace.root.resolve(strict=False)
+    resolved_mem = workspace.memory_dir.resolve(strict=False)
+    if resolved_target == resolved_mem or resolved_mem in resolved_target.parents:
+        raise ValidationError(f"snapshot destination cannot reside inside .memory bank: {target}")
+    if resolved_target == resolved_ws or (
+        (workspace.is_readonly or workspace.is_frozen) and resolved_ws in resolved_target.parents
+    ):
+        raise ValidationError(f"snapshot destination must be outside read-only/frozen workspace: {target}")
+
+
 def write_snapshot_reader(workspace: Workspace, target: Path) -> None:
     """A portable reader is a separate, minimal framework next to snapshot data."""
     reader = target / "framework"

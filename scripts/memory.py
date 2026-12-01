@@ -6,6 +6,8 @@ import json
 import sys
 from pathlib import Path
 
+sys.dont_write_bytecode = True
+
 
 FRAMEWORK_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(FRAMEWORK_ROOT / "lib"))
@@ -53,6 +55,8 @@ def build_parser() -> argparse.ArgumentParser:
     render = commands.add_parser("render", help="materialize a neutral normal-task view")
     render.add_argument("--task", required=True, help="standard or built-in task id")
     render.add_argument("--exclude-local", action="store_true")
+    render.add_argument("--readonly", action="store_true", help="render a read-only view without bank writes")
+    render.add_argument("--output", type=Path, default=None, help="explicit output file path (required with --readonly)")
 
     relabel = commands.add_parser("relabel", help="prepare or publish annotation proposals")
     relabel_commands = relabel.add_subparsers(dest="relabel_command", required=True)
@@ -155,6 +159,9 @@ def main(argv: list[str] | None = None) -> int:
                 workspace,
                 args.task,
                 include_local=not args.exclude_local,
+                output_path=args.output,
+                write_manifest=(not args.readonly and args.output is None),
+                session_mode="readonly" if args.readonly else None,
             )
             output = {
                 "path": str(result["path"]),

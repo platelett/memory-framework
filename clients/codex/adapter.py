@@ -30,7 +30,13 @@ from memory_framework.preflight import (
 )
 from memory_framework.rendering import render_auto_view, render_task_view
 from memory_framework.tasking import BUILT_IN_TASKS, resolve_task
-from memory_framework.workspace import Workspace, atomic_write_json, atomic_write_text
+from memory_framework.workspace import (
+    Workspace,
+    atomic_write_json,
+    atomic_write_text,
+    ensure_external_private_directory,
+    external_readonly_runtime_root,
+)
 
 
 PREFERENCES_VERSION = 1
@@ -64,9 +70,9 @@ class CodexAdapter:
         if isinstance(session_mode, SessionMode):
             self.session_mode = session_mode
         elif session_mode is not None:
-            self.session_mode = parse_session_mode(session_mode)
+            self.session_mode = parse_session_mode(session_mode, explicit=True)
         else:
-            self.session_mode = active_session_mode()
+            self.session_mode = workspace.session_mode
         self.worktree_meta = dict(worktree_meta or {})
         self.main_workspace_root = main_workspace_root
         configured_home = os.environ.get("CODEX_HOME")
@@ -88,8 +94,24 @@ class CodexAdapter:
         self._leases: dict[str, str] = {}
 
     @property
+    def _use_external_runtime(self) -> bool:
+        return self.session_mode.is_readonly or self.workspace.is_readonly
+
+    @property
+    def _external_root(self) -> Path:
+        return external_readonly_runtime_root(self.workspace.root)
+
+    @property
     def profiles_dir(self) -> Path:
+        if self._use_external_runtime:
+            return self._external_root / "clients" / "codex" / "profiles"
         return self.workspace.memory_dir / "clients" / "codex" / "profiles"
+
+    @property
+    def launches_dir(self) -> Path:
+        if self._use_external_runtime:
+            return self._external_root / "generated" / "clients" / "codex" / "launches"
+        return self.workspace.generated_dir / "clients" / "codex" / "launches"
 
     @property
     def preferences_path(self) -> Path:
@@ -97,6 +119,8 @@ class CodexAdapter:
 
     @property
     def registrations_dir(self) -> Path:
+        if self._use_external_runtime:
+            return self._external_root / "state" / "clients" / "codex" / "registrations"
         return self.workspace.state_dir / "clients" / "codex" / "registrations"
 
     @property
@@ -206,7 +230,7 @@ class CodexAdapter:
         include_user_instructions: bool = True,
     ) -> tuple[str, Path]:
         if self.session_mode.is_readonly and key not in {"annotation-preflight", "auto"}:
-            self.workspace.assert_not_frozen("build Codex profile")
+            self.workspace.assert_compatible()
         else:
             self.workspace.assert_mutable("build Codex profile")
         self.ensure_no_project_override()
@@ -225,9 +249,14 @@ class CodexAdapter:
             "\n\n[features]\nterminal_visualization_instructions = true\n"
         )
 
-        self._ensure_private_directory(self.profiles_dir)
-        self._ensure_private_directory(self.registrations_dir)
-        self._ensure_private_directory(output.parent)
+        if self._use_external_runtime and key not in {"annotation-preflight", "auto"}:
+            ensure_external_private_directory(self.profiles_dir)
+            ensure_external_private_directory(self.registrations_dir)
+            ensure_external_private_directory(output.parent)
+        else:
+            self._ensure_private_directory(self.profiles_dir)
+            self._ensure_private_directory(self.registrations_dir)
+            self._ensure_private_directory(output.parent)
         atomic_write_text(profile_path, content, mode=0o600)
 
         self._ensure_private_directory(self.codex_home)
@@ -301,9 +330,7 @@ class CodexAdapter:
             expected_registration.unlink()
         expected_profile.unlink(missing_ok=True)
         generated = Path(str(value.get("generated", ""))).resolve()
-        generated_root = (
-            self.workspace.generated_dir / "clients" / "codex" / "launches"
-        ).resolve()
+        generated_root = self.launches_dir.resolve()
         try:
             generated.relative_to(generated_root)
         except ValueError:
@@ -344,14 +371,7 @@ class CodexAdapter:
         standard = load_task_types(self.workspace.tasks_dir)
         resolve_task(task_id, standard)
         launch_id = uuid.uuid4().hex
-        output = (
-            self.workspace.generated_dir
-            / "clients"
-            / "codex"
-            / "launches"
-            / launch_id
-            / "developer-instructions.md"
-        )
+        output = self.launches_dir / launch_id / "developer-instructions.md"
         result = render_task_view(
             self.workspace,
             task_id,

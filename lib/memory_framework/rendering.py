@@ -22,6 +22,7 @@ from .workspace import (
     Workspace,
     atomic_write_json,
     atomic_write_text,
+    ensure_external_private_directory,
     json_digest,
     sha256_bytes,
 )
@@ -165,6 +166,12 @@ def _matching_issues(
     return selected
 
 
+def _path_inside_memory_bank(workspace: Workspace, target: Path) -> bool:
+    resolved_mem = workspace.memory_dir.resolve(strict=False)
+    resolved_target = target.expanduser().resolve(strict=False)
+    return resolved_target == resolved_mem or resolved_mem in resolved_target.parents
+
+
 def render_task_view(
     workspace: Workspace,
     task_id: str,
@@ -174,13 +181,23 @@ def render_task_view(
     write_manifest: bool = True,
     session_mode: str | None = None,
     worktree_meta: dict[str, object] | None = None,
+    persist_output: bool = True,
 ) -> dict[str, object]:
-    effective_mode = parse_session_mode(session_mode) if session_mode is not None else active_session_mode()
+    effective_mode = (
+        parse_session_mode(session_mode, explicit=True)
+        if session_mode is not None
+        else workspace.session_mode
+    )
     if effective_mode.is_readonly:
-        if output_path is None or write_manifest:
-            workspace.assert_mutable("render a persistent task view")
-        else:
-            workspace.assert_not_frozen("render a task view")
+        workspace.assert_compatible()
+        if persist_output and (
+            output_path is None
+            or write_manifest
+            or _path_inside_memory_bank(workspace, output_path)
+        ):
+            raise ValidationError(
+                "memory session is read-only (MEMORY_MODE=readonly); refusing to write task view inside .memory"
+            )
     else:
         workspace.assert_mutable("render a task view")
     records, standard_tasks, matrices = load_annotation_snapshot(workspace)
@@ -267,7 +284,7 @@ def render_task_view(
     target = output_path or workspace.generated_dir / "views" / task.id / "normal.md"
     metrics_path = target.with_name("metrics.json")
     previous: dict[str, object] = {}
-    if metrics_path.exists():
+    if not effective_mode.is_readonly and persist_output and metrics_path.exists():
         try:
             previous = json.loads(metrics_path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError):
@@ -285,30 +302,39 @@ def render_task_view(
         key: metrics[key] - int(previous.get(key, metrics[key]))
         for key in ("always_bytes", "eager_bytes", "lazy_bytes", "total_bytes")
     }
-    workspace.ensure_private_runtime_directory(target.parent)
-    atomic_write_text(target, content, mode=0o600)
-    atomic_write_json(metrics_path, metrics, mode=0o600)
     manifest_path: Path | None = None
-    if write_manifest:
-        manifest_path = target.with_name("manifest.json")
-        manifest = _task_view_manifest(
-            workspace,
-            task,
-            records,
-            matrices,
-            include_local=include_local,
-            content=content,
-            target=target,
-        )
-        atomic_write_json(manifest_path, manifest, mode=0o600)
-    should_log_render = output_path is None
-    if not should_log_render and output_path is not None:
+    if persist_output:
+        if effective_mode.is_readonly:
+            assert output_path is not None
+            try:
+                ensure_external_private_directory(target.parent)
+            except ValidationError:
+                target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            atomic_write_text(target, content, mode=0o600)
+        else:
+            workspace.ensure_private_runtime_directory(target.parent)
+            atomic_write_text(target, content, mode=0o600)
+            atomic_write_json(metrics_path, metrics, mode=0o600)
+            if write_manifest:
+                manifest_path = target.with_name("manifest.json")
+                manifest = _task_view_manifest(
+                    workspace,
+                    task,
+                    records,
+                    matrices,
+                    include_local=include_local,
+                    content=content,
+                    target=target,
+                )
+                atomic_write_json(manifest_path, manifest, mode=0o600)
+    should_log_render = persist_output and not effective_mode.is_readonly and output_path is None
+    if not should_log_render and persist_output and not effective_mode.is_readonly and output_path is not None:
         try:
             output_path.resolve().relative_to(workspace.generated_dir.resolve())
             should_log_render = True
         except ValueError:
             should_log_render = False
-    if should_log_render and not effective_mode.is_readonly:
+    if should_log_render:
         from .stats import record_render_event
 
         record_render_event(

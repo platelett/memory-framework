@@ -8,12 +8,20 @@ import uuid
 from dataclasses import dataclass
 from pathlib import Path
 
+sys.dont_write_bytecode = True
+
 
 FRAMEWORK_ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(FRAMEWORK_ROOT / "lib"))
 sys.path.insert(0, str(FRAMEWORK_ROOT / "clients"))
 
-from base import load_handoff, prepare_session_workspace, validate_session_mode_flags  # noqa: E402
+from base import (  # noqa: E402
+    NATIVE_AGY_MODES,
+    load_handoff,
+    prepare_session_workspace,
+    reject_misplaced_memory_flags,
+    validate_session_mode_flags,
+)
 from agy.adapter import AgyAdapter, default_executable  # noqa: E402
 from agy.snapshot import export_snapshot  # noqa: E402
 from agy.terminal import LaunchCancelled, terminal_streams  # noqa: E402
@@ -22,17 +30,16 @@ from memory_framework.modes import SessionMode, parse_session_mode  # noqa: E402
 
 
 UTILITY_COMMANDS = {
-    "agent", "agents", "changelog", "help", "install", "mcp", "mic-serve",
-    "models", "plugin", "plugins", "remote-control", "update",
+    "agent", "agents", "changelog", "conversations", "help", "install", "mcp",
+    "mic-serve", "models", "plugin", "plugins", "remote-control", "update",
 }
 VALUE_OPTIONS = {
     "--add-dir", "--agent", "--conversation", "--effort", "--input-format",
     "--json-schema", "--log-file", "--mode", "--model", "--new-project",
     "--output-format", "--print", "-p", "--print-timeout", "--project",
-    "--prompt", "--prompt-interactive", "-i",
+    "--prompt", "--prompt-interactive", "-i", "--resume", "-r",
 }
 PROMPT_OPTIONS = {"--print", "-p", "--prompt", "--prompt-interactive", "-i"}
-NATIVE_AGY_MODES = {"accept-edits", "auto", "plan"}
 
 
 def native_options(arguments):
@@ -81,6 +88,9 @@ def _parse_memory_arguments(argv: list[str]) -> MemoryArguments:
             accept_limitations = True
         elif argument == "--raw":
             raw = True
+            if session_mode is None and not any((auto, task, list_tasks, snapshot, include_local, accept_limitations)):
+                remaining.extend(argv[index + 1 :])
+                break
         elif argument == "--auto":
             auto = True
         elif argument == "--list":
@@ -92,15 +102,20 @@ def _parse_memory_arguments(argv: list[str]) -> MemoryArguments:
             if "=" in argument:
                 raw_mode = argument.split("=", 1)[1]
                 next_idx = index
+                consumed = [argument]
             else:
                 if index + 1 >= len(argv):
                     raise ValidationError(f"{argument} requires a value")
                 raw_mode = argv[index + 1]
                 next_idx = index + 1
+                consumed = [argument, raw_mode]
             if not is_explicit_mem_flag and raw_mode in NATIVE_AGY_MODES:
-                remaining.extend(argv[index:])
-                break
-            session_mode = parse_session_mode(raw_mode)
+                remaining.extend(consumed)
+                index = next_idx + 1
+                continue
+            if session_mode is not None:
+                raise ValidationError("duplicate --mode/--memory-mode option")
+            session_mode = parse_session_mode(raw_mode, explicit=True)
             index = next_idx
         elif argument == "--task" or argument.startswith("--task="):
             if argument == "--task":
@@ -170,7 +185,7 @@ def _unsupported_memory_operation(arguments: list[str]) -> str | None:
 
 
 def _is_continuation(arguments: list[str]) -> bool:
-    return any(name in {"-c", "--continue", "--conversation"} for name, _ in native_options(arguments))
+    return any(name in {"-c", "--continue", "--conversation", "-r", "--resume"} for name, _ in native_options(arguments))
 
 
 def _extract_new_request(arguments: list[str]) -> str | None:
@@ -353,12 +368,20 @@ def main(argv: list[str] | None = None) -> int:
             snapshot=memory.snapshot,
         )
         if memory.raw or (
-            not any((memory.auto, memory.task, memory.list_tasks, memory.snapshot, memory.session_mode))
+            not any((memory.auto, memory.task, memory.list_tasks, memory.snapshot))
+            and (memory.session_mode is None or memory.session_mode.is_readonly)
             and _is_utility(memory.remaining)
         ):
             _exec_passthrough(memory.remaining)
             return 0
 
+        if memory.remaining and not memory.remaining[0].startswith("-") and memory.remaining[0] not in UTILITY_COMMANDS:
+            memory.remaining[:1] = ["--prompt-interactive", memory.remaining[0]]
+        reject_misplaced_memory_flags(
+            memory.remaining,
+            value_options=VALUE_OPTIONS,
+            allow_native_agy_modes=True,
+        )
         os.umask(0o077)
         workspace, resolved_mode, worktree_meta, main_ws_root = prepare_session_workspace(
             effective_mode,
@@ -376,10 +399,7 @@ def main(argv: list[str] | None = None) -> int:
             main_workspace_root=main_ws_root,
         )
         adapter.accept_limitations = memory.accept_limitations
-        if memory.remaining and not memory.remaining[0].startswith("-") and memory.remaining[0] not in UTILITY_COMMANDS:
-            memory.remaining[:1] = ["--prompt-interactive", memory.remaining[0]]
         adapter.validate_launch_arguments(memory.remaining)
-        adapter.cleanup_registrations()
         if memory.list_tasks:
             if memory.remaining:
                 raise ValidationError(
@@ -399,6 +419,7 @@ def main(argv: list[str] | None = None) -> int:
                 )
             )
             return 0
+        adapter.cleanup_registrations()
         if memory.task:
             _run_selected_task(adapter, memory.task, memory.remaining)
             return 0

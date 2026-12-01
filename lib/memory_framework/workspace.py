@@ -4,13 +4,14 @@ import fcntl
 import hashlib
 import json
 import os
+import stat
 import tempfile
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Iterator
 
 from .errors import ValidationError
-from .modes import active_session_mode
+from .modes import SessionMode, active_session_mode, parse_session_mode
 from memory_protocol import DATA_PROTOCOL, bank_manifest, framework_manifest
 from memory_protocol import discover_workspace as _discover_workspace
 
@@ -40,12 +41,75 @@ def discover_workspace(explicit: Path | str | None = None, *, allow_missing: boo
         raise ValidationError(str(exc)) from exc
 
 
+def ensure_external_private_directory(path: Path) -> Path:
+    """Create and verify an owner-only, symlink-free runtime directory outside a frozen/readonly bank."""
+    expanded = path.expanduser()
+    if not expanded.is_absolute():
+        expanded = (Path.cwd() / expanded).absolute()
+    base_tmp = Path(tempfile.gettempdir()).resolve()
+    try:
+        rel = expanded.relative_to(base_tmp)
+    except ValueError as exc:
+        raise ValidationError(f"external runtime path must reside under {base_tmp}: {expanded}") from exc
+    current = base_tmp
+    for part in rel.parts:
+        if part in {"", ".", ".."}:
+            raise ValidationError(f"unsafe external runtime path component in {expanded}")
+        current = current / part
+        if os.path.lexists(current):
+            meta = current.lstat()
+            if stat.S_ISLNK(meta.st_mode) or not stat.S_ISDIR(meta.st_mode):
+                raise ValidationError(f"external runtime directory is a symlink or non-directory: {current}")
+            if meta.st_uid != os.getuid():
+                raise ValidationError(f"external runtime directory is owned by another user: {current}")
+        else:
+            current.mkdir(mode=0o700, exist_ok=True)
+            meta = current.lstat()
+            if stat.S_ISLNK(meta.st_mode) or not stat.S_ISDIR(meta.st_mode) or meta.st_uid != os.getuid():
+                raise ValidationError(f"external runtime directory must be an owned real directory: {current}")
+        fd = os.open(str(current), os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0))
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid():
+                raise ValidationError(f"unsafe external runtime directory ownership: {current}")
+            os.fchmod(fd, 0o700)
+        finally:
+            os.close(fd)
+    return current
+
+
+def external_readonly_runtime_root(workspace_root: Path) -> Path:
+    digest = hashlib.sha256(str(workspace_root.resolve()).encode("utf-8")).hexdigest()[:16]
+    base = Path(tempfile.gettempdir()).resolve() / f"memory-framework-{os.getuid()}" / "readonly" / digest
+    return ensure_external_private_directory(base)
+
+
 class Workspace:
-    def __init__(self, root: Path | str, *, framework_root: Path | str | None = None):
+    def __init__(
+        self,
+        root: Path | str,
+        *,
+        framework_root: Path | str | None = None,
+        session_mode: SessionMode | str | None = None,
+    ):
         self.root = Path(root).expanduser().resolve()
         self.memory_dir = self.root / ".memory"
         self.framework_root = Path(framework_root or FRAMEWORK_ROOT).expanduser().resolve()
+        if isinstance(session_mode, SessionMode):
+            self.session_mode = session_mode
+        elif session_mode is not None:
+            self.session_mode = parse_session_mode(session_mode, explicit=True)
+        else:
+            self.session_mode = active_session_mode()
         self.assert_compatible()
+
+    @property
+    def is_readonly(self) -> bool:
+        return self.session_mode.is_readonly or active_session_mode().is_readonly
+
+    @property
+    def is_frozen(self) -> bool:
+        return any(s.exists() or s.is_symlink() for s in self.freeze_sentinels)
 
     def assert_compatible(self) -> None:
         try:
@@ -118,33 +182,52 @@ class Workspace:
 
     def assert_mutable(self, operation: str) -> None:
         self.assert_not_frozen(operation)
-        if active_session_mode().is_readonly:
+        if self.is_readonly:
             raise ValidationError(
                 f"memory session is read-only (MEMORY_MODE=readonly); refusing to {operation}"
             )
 
+    def _verify_no_symlink_dir(self, directory: Path, *, create: bool) -> None:
+        if os.path.lexists(directory):
+            meta = directory.lstat()
+            if stat.S_ISLNK(meta.st_mode) or not stat.S_ISDIR(meta.st_mode):
+                raise ValidationError(f"runtime directory must be a real directory, not a symlink: {directory}")
+            if meta.st_uid != os.getuid():
+                raise ValidationError(f"runtime directory is owned by another user: {directory}")
+        elif create:
+            directory.mkdir(mode=0o700, exist_ok=True)
+            meta = directory.lstat()
+            if stat.S_ISLNK(meta.st_mode) or not stat.S_ISDIR(meta.st_mode) or meta.st_uid != os.getuid():
+                raise ValidationError(f"runtime directory must be an owned real directory: {directory}")
+        else:
+            return
+        fd = os.open(str(directory), os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0))
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid():
+                raise ValidationError(f"runtime directory failed ownership check: {directory}")
+            if directory != self.memory_dir:
+                os.fchmod(fd, 0o700)
+        finally:
+            os.close(fd)
+
     def ensure_private_runtime_directory(self, path: Path) -> None:
-        resolved = path.expanduser().resolve()
-        permitted = (
-            self.generated_dir.resolve(),
-            self.state_dir.resolve(),
-            (self.memory_dir / "clients").resolve(),
-        )
-        roots = [root for root in permitted if resolved == root or root in resolved.parents]
-        if not roots:
-            raise ValidationError(f"not a framework runtime directory: {resolved}")
-        root = max(roots, key=lambda item: len(item.parts))
-        current = root
-        current.mkdir(parents=True, exist_ok=True, mode=0o700)
-        if current.stat().st_uid != os.getuid():
-            raise ValidationError(f"runtime directory is owned by another user: {current}")
-        current.chmod(0o700)
-        for part in resolved.relative_to(root).parts:
+        expanded = path.expanduser()
+        if not expanded.is_absolute():
+            expanded = (Path.cwd() / expanded).absolute()
+        if self.memory_dir.is_symlink() or not self.memory_dir.is_dir():
+            raise ValidationError(f"workspace .memory must be a real directory: {self.memory_dir}")
+        permitted_names = ("generated", "state", "clients")
+        try:
+            rel_to_mem = expanded.relative_to(self.memory_dir)
+        except ValueError as exc:
+            raise ValidationError(f"not a framework runtime directory: {expanded}") from exc
+        if not rel_to_mem.parts or rel_to_mem.parts[0] not in permitted_names or any(p in {".", ".."} for p in rel_to_mem.parts):
+            raise ValidationError(f"not a framework runtime directory: {expanded}")
+        current = self.memory_dir
+        for part in rel_to_mem.parts:
             current = current / part
-            current.mkdir(exist_ok=True, mode=0o700)
-            if current.stat().st_uid != os.getuid():
-                raise ValidationError(f"runtime directory is owned by another user: {current}")
-            current.chmod(0o700)
+            self._verify_no_symlink_dir(current, create=True)
 
     @contextmanager
     def annotation_lock(self, *, mutable: bool = False) -> Iterator[None]:
@@ -152,24 +235,36 @@ class Workspace:
         if mutable:
             self.assert_mutable("lock annotations for mutation")
         lock_path = self.state_dir / "annotations.lock"
-        if not lock_path.exists():
-            if any(path.exists() or path.is_symlink() for path in self.freeze_sentinels) or (
-                not mutable and active_session_mode().is_readonly
-            ):
+        if not mutable and (not lock_path.exists() or self.is_frozen or self.is_readonly):
+            if not lock_path.exists() or self.state_dir.is_symlink() or lock_path.is_symlink():
                 yield
                 return
-            self.state_dir.mkdir(parents=True, exist_ok=True)
-            os.chmod(self.state_dir, 0o700)
-            lock_path.touch(mode=0o600)
-        mode = "r+" if mutable else "r"
-        with lock_path.open(mode, encoding="utf-8") as handle:
+        if mutable:
+            self.ensure_private_runtime_directory(self.state_dir)
+        nofollow = getattr(os, "O_NOFOLLOW", 0)
+        open_flags = (os.O_CREAT | os.O_RDWR | nofollow) if mutable else (os.O_RDONLY | nofollow)
+        try:
+            fd = os.open(str(lock_path), open_flags, 0o600)
+        except FileNotFoundError:
+            if not mutable:
+                yield
+                return
+            raise
+        except OSError as exc:
+            raise ValidationError(f"cannot open annotation lock safely ({lock_path}): {exc}") from exc
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid():
+                raise ValidationError(f"annotation lock is not an owned regular file: {lock_path}")
             if mutable:
-                os.chmod(lock_path, 0o600)
-            fcntl.flock(handle.fileno(), fcntl.LOCK_EX if mutable else fcntl.LOCK_SH)
+                os.fchmod(fd, 0o600)
+            fcntl.flock(fd, fcntl.LOCK_EX if mutable else fcntl.LOCK_SH)
             try:
                 yield
             finally:
-                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+                fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
 
 
 def initialize_bank(root: Path | str) -> Workspace:

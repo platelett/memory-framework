@@ -108,6 +108,8 @@ def main() -> int:
 
         environment = os.environ.copy()
         environment["PYTHONDONTWRITEBYTECODE"] = "1"
+        for env_key in ("MEMORY_MODE", "MEMORY_WORKSPACE", "MEMORY_MAIN_WORKSPACE", "MEMORY_WRITE_CONFIRMATION"):
+            environment.pop(env_key, None)
         bank = Path(temporary) / "independent-bank"
         subprocess.run(
             ["python3", str(root / "framework" / "scripts" / "memory.py"), "--workspace", str(bank), "init"],

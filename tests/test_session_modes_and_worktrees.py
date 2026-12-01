@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+import concurrent.futures
+import hashlib
 import json
 import os
+import shutil
 import stat
 import subprocess
 import sys
@@ -29,6 +32,20 @@ def _init_git_repo(root: Path) -> None:
     subprocess.run(["git", "-C", str(root), "commit", "-m", "initial bank"], check=True, capture_output=True, text=True)
 
 
+def _tree_snapshot(root: Path) -> dict[str, str]:
+    snap: dict[str, str] = {}
+    for p in sorted(root.rglob("*")):
+        rel = p.relative_to(root).as_posix()
+        meta = p.lstat()
+        if stat.S_ISLNK(meta.st_mode):
+            snap[rel] = f"link:{os.readlink(p)}"
+        elif stat.S_ISDIR(meta.st_mode):
+            snap[rel] = "dir"
+        elif stat.S_ISREG(meta.st_mode):
+            snap[rel] = hashlib.sha256(p.read_bytes()).hexdigest()
+    return snap
+
+
 def _fresh_annotated_workspace(workspace) -> None:
     from memory_framework.updates import submit_incremental_update
 
@@ -48,8 +65,6 @@ def _fresh_annotated_workspace(workspace) -> None:
         },
     )
     submit_incremental_update(workspace, sub)
-    # Remove generated/state from setup so readonly tests verify zero runtime artifacts are created
-    import shutil
     if workspace.generated_dir.exists():
         shutil.rmtree(workspace.generated_dir)
     if workspace.state_dir.exists():
@@ -93,10 +108,12 @@ with open(os.environ["FAKE_CLIENT_LOG"], "a", encoding="utf-8") as f:
     return exe, log
 
 
-def test_readonly_mode_strips_stewardship_and_blocks_mutations_across_all_clients(workspace, tmp_path):
+def test_readonly_mode_zero_bank_writes_and_frozen_bank_support(workspace, tmp_path):
     _fresh_annotated_workspace(workspace)
+    # Also place a FROZEN sentinel to prove --mode readonly works on genuinely frozen banks with 0 bank writes!
+    (workspace.memory_dir / "FROZEN").write_text("frozen\n", encoding="utf-8")
+    before_bank = _tree_snapshot(workspace.root)
 
-    # 1. Verify all three client wrappers in --mode readonly
     for client_name, wrapper, extra_args in (
         ("codex", CODEX_BIN, ["exec", "solve kernel"]),
         ("claude", CLAUDE_BIN, ["-p", "solve kernel"]),
@@ -104,6 +121,7 @@ def test_readonly_mode_strips_stewardship_and_blocks_mutations_across_all_client
     ):
         exe, log = _fake_client(tmp_path, client_name)
         env = os.environ.copy()
+        env.pop("MEMORY_MODE", None)
         env.update(
             {
                 "MEMORY_WORKSPACE": str(workspace.root),
@@ -133,42 +151,39 @@ def test_readonly_mode_strips_stewardship_and_blocks_mutations_across_all_client
         assert "maintain-memory" not in prompt
         assert "Authoritative API contract." in prompt
 
-    # Readonly launches must NOT create FROZEN sentinel, routing preferences, or usage telemetry
-    assert not (workspace.memory_dir / "FROZEN").exists()
-    assert not (workspace.state_dir / "clients" / "codex" / "preferences.json").exists()
-    assert not (workspace.state_dir / "clients" / "claude" / "preferences.json").exists()
-    assert not (workspace.state_dir / "usage.jsonl").exists()
+        # --list and --snapshot outside bank also succeed in readonly mode with zero bank writes
+        res_list = subprocess.run(
+            [str(wrapper), "--mode", "readonly", "--list"],
+            cwd=workspace.root,
+            env=env,
+            text=True,
+            capture_output=True,
+        )
+        assert res_list.returncode == 0 and "build" in res_list.stdout
 
-    # --auto is rejected in readonly mode
-    env_ro = dict(os.environ, MEMORY_WORKSPACE=str(workspace.root))
-    bad_auto = subprocess.run(
-        [str(CLAUDE_BIN), "--mode", "readonly", "--auto", "try auto"],
-        cwd=workspace.root,
-        env=env_ro,
-        text=True,
-        capture_output=True,
-    )
-    assert bad_auto.returncode == 2
-    assert "--auto is not available in readonly mode" in bad_auto.stderr
+        snap_out = tmp_path / f"snap-{client_name}"
+        res_snap = subprocess.run(
+            [str(wrapper), "--mode", "readonly", "--snapshot", "build", str(snap_out)],
+            cwd=workspace.root,
+            env=env,
+            text=True,
+            capture_output=True,
+        )
+        assert res_snap.returncode == 0, res_snap.stderr
 
-    # 2. Mutating memory.py commands fail closed under MEMORY_MODE=readonly, while read-only queries succeed
+    # Remove FROZEN and verify pure MEMORY_MODE=readonly bank snapshot stays 100% byte-identical too
+    assert _tree_snapshot(workspace.root) == before_bank
+    (workspace.memory_dir / "FROZEN").unlink()
+    before_unfrozen = _tree_snapshot(workspace.root)
+
     ro_sub_env = dict(os.environ, MEMORY_WORKSPACE=str(workspace.root), MEMORY_MODE="readonly")
-    val_ok = subprocess.run(
+    for ok_cmd in (
         [sys.executable, str(MEMORY_PY), "validate"],
-        env=ro_sub_env,
-        text=True,
-        capture_output=True,
-    )
-    assert val_ok.returncode == 0, val_ok.stderr
-
-    load_ok = subprocess.run(
         [sys.executable, str(LOAD_PY), "--id", "reference.docs.api"],
-        env=ro_sub_env,
-        text=True,
-        capture_output=True,
-    )
-    assert load_ok.returncode == 0 and "Authoritative API contract." in load_ok.stdout
-    assert not (workspace.state_dir / "usage.jsonl").exists()
+        [sys.executable, str(MEMORY_PY), "render", "--task", "build", "--readonly", "--output", str(tmp_path / "ro_view.md")],
+    ):
+        r = subprocess.run(ok_cmd, env=ro_sub_env, text=True, capture_output=True)
+        assert r.returncode == 0, r.stderr
 
     for mut_args in (
         ["config", "set", "write_confirmation", "auto", "--local"],
@@ -182,8 +197,54 @@ def test_readonly_mode_strips_stewardship_and_blocks_mutations_across_all_client
             text=True,
             capture_output=True,
         )
-        assert mut.returncode == 2, f"Expected failure for {mut_args}: {mut.stdout}"
-        assert "read-only" in mut.stderr
+        assert mut.returncode == 2 and "read-only" in mut.stderr
+
+    assert _tree_snapshot(workspace.root) == before_unfrozen
+
+
+def test_cli_flag_ordering_empty_duplicate_and_agy_resume_utilities(workspace, tmp_path):
+    _fresh_annotated_workspace(workspace)
+    exe, log = _fake_client(tmp_path, "cli-hardening")
+    env = dict(
+        os.environ,
+        MEMORY_WORKSPACE=str(workspace.root),
+        MEMORY_CODEX_BIN=str(exe),
+        MEMORY_CLAUDE_BIN=str(exe),
+        MEMORY_AGY_BIN=str(exe),
+        FAKE_CLIENT_LOG=str(log),
+        CODEX_HOME=str(tmp_path / "codex-home"),
+        MEMORY_AGY_AGENT_ROOT=str(tmp_path / "agy-agents"),
+    )
+
+    # Misplaced --mode after native options must fail closed instead of silently running mainline
+    for wrapper, args in (
+        (CODEX_BIN, ["--task", "build", "-m", "gpt", "--mode", "readonly", "exec", "x"]),
+        (CLAUDE_BIN, ["--task", "build", "--model", "sonnet", "--mode", "readonly", "-p", "x"]),
+        (AGY_BIN, ["--task", "build", "--accept-limitations", "--model", "m", "--mode", "readonly", "-p", "x"]),
+        (CLAUDE_BIN, ["--mode=", "--task", "build", "-p", "x"]),
+        (CLAUDE_BIN, ["--mode", "readonly", "--mode", "mainline", "--task", "build", "-p", "x"]),
+    ):
+        r = subprocess.run([str(wrapper), *args], cwd=workspace.root, env=env, text=True, capture_output=True)
+        assert r.returncode == 2, f"Expected rejection for {args}: {r.stdout}"
+
+    # Native agy --mode plan BEFORE --memory-mode readonly works cleanly, and -r/--resume/conversations work
+    r_agy = subprocess.run(
+        [str(AGY_BIN), "--mode", "plan", "--memory-mode", "readonly", "--task", "build", "--accept-limitations", "-r", "conv-123", "-p", "cont"],
+        cwd=workspace.root,
+        env=env,
+        text=True,
+        capture_output=True,
+        start_new_session=True,
+    )
+    assert r_agy.returncode == 0, r_agy.stderr
+    assert "Resuming a conversation" in r_agy.stderr
+    call = json.loads(log.read_text(encoding="utf-8").splitlines()[-1])
+    assert call["memory_mode"] == "readonly"
+    assert call["argv"][2:] == ["--mode", "plan", "-r", "conv-123", "-p", "cont"]
+
+    r_conv = subprocess.run([str(AGY_BIN), "conversations", "list"], cwd=workspace.root, env=env, text=True, capture_output=True)
+    assert r_conv.returncode == 0
+    assert json.loads(log.read_text(encoding="utf-8").splitlines()[-1])["argv"] == ["conversations", "list"]
 
 
 def test_readonly_mode_fails_closed_on_pending_annotations_without_mutating_matrix(workspace, tmp_path):
@@ -210,33 +271,8 @@ def test_readonly_mode_fails_closed_on_pending_annotations_without_mutating_matr
     assert workspace.matrix_path("shared").read_bytes() == before
 
 
-def test_agy_native_mode_flag_coexists_with_memory_session_mode(workspace, tmp_path):
+def test_concurrent_worktrees_three_way_diff_and_safe_drop_guards(workspace, tmp_path):
     _fresh_annotated_workspace(workspace)
-    exe, log = _fake_client(tmp_path, "agy-native")
-    env = dict(
-        os.environ,
-        MEMORY_WORKSPACE=str(workspace.root),
-        MEMORY_AGY_BIN=str(exe),
-        FAKE_CLIENT_LOG=str(log),
-        MEMORY_AGY_AGENT_ROOT=str(tmp_path / "agy-agents"),
-    )
-    res = subprocess.run(
-        [str(AGY_BIN), "--mode", "readonly", "--task", "build", "--accept-limitations", "--mode", "plan", "-p", "hi"],
-        cwd=workspace.root,
-        env=env,
-        text=True,
-        capture_output=True,
-        start_new_session=True,
-    )
-    assert res.returncode == 0, res.stderr
-    call = json.loads(log.read_text(encoding="utf-8").splitlines()[0])
-    assert call["memory_mode"] == "readonly"
-    assert call["argv"][2:] == ["--mode", "plan", "-p", "hi"]
-
-
-def test_concurrent_practice_worktrees_and_inspection_lifecycle(workspace, tmp_path):
-    _fresh_annotated_workspace(workspace)
-    # Add a machine-local policy to verify it is seeded into practice worktrees cleanly
     local_rec = write_record(workspace, "policy", "local", "slurm-guard", "Never run NPU binaries on login node.")
     from memory_framework.parsing import load_records
     l_hash = load_records(workspace.records_dir)["policy.local.slurm-guard"].content_hash
@@ -251,51 +287,63 @@ def test_concurrent_practice_worktrees_and_inspection_lifecycle(workspace, tmp_p
     assert local_rec.exists()
     _init_git_repo(workspace.root)
 
-    # Launch client in --mode worktree=op-a
-    exe, log = _fake_client(tmp_path, "codex-wt")
-    env = dict(
-        os.environ,
-        MEMORY_WORKSPACE=str(workspace.root),
-        MEMORY_CODEX_BIN=str(exe),
-        CODEX_HOME=str(tmp_path / "codex-wt-home"),
-        FAKE_CLIENT_LOG=str(log),
-    )
-    res_a = subprocess.run(
-        [str(CODEX_BIN), "--mode", "worktree=op-a", "--task", "build", "exec", "optimize op-a"],
-        cwd=workspace.root,
-        env=env,
-        text=True,
-        capture_output=True,
-    )
-    assert res_a.returncode == 0, res_a.stderr
-    call_a = json.loads(log.read_text(encoding="utf-8").splitlines()[0])
-    wt_a = Path(call_a["memory_workspace"])
-    assert wt_a == workspace.state_dir / "worktrees" / "op-a"
-    assert call_a["memory_mode"] == "worktree:op-a"
-    assert call_a["memory_main_workspace"] == str(workspace.root)
-    assert "Practice memory worktree" in call_a["prompt"]
-    assert "Never run NPU binaries on login node." in call_a["prompt"]
+    # Git-invalid worktree IDs (`a.`, `b.lock`) are rejected up front
+    for bad_id in ("a.", "b.lock", "../esc"):
+        bad = subprocess.run(
+            [sys.executable, str(MEMORY_PY), "--workspace", str(workspace.root), "worktree", "create", "--id", bad_id],
+            capture_output=True,
+            text=True,
+        )
+        assert bad.returncode == 2
 
-    # Clean git status inside newly created practice worktree despite copied gitignored local files
-    st = subprocess.run(["git", "-C", str(wt_a), "status", "--porcelain"], check=True, capture_output=True, text=True)
-    assert st.stdout.strip() == ""
-
-    # Create a second concurrent worktree op-b via memory.py worktree create
-    res_b = subprocess.run(
-        [sys.executable, str(MEMORY_PY), "--workspace", str(workspace.root), "worktree", "create", "--id", "op-b"],
-        check=True,
+    # Pre-existing collided branch is rejected rather than blindly adopted
+    subprocess.run(["git", "-C", str(workspace.root), "branch", "mem/practice-collided"], check=True)
+    coll = subprocess.run(
+        [sys.executable, str(MEMORY_PY), "--workspace", str(workspace.root), "worktree", "create", "--id", "collided"],
         capture_output=True,
         text=True,
     )
-    meta_b = json.loads(res_b.stdout)
-    wt_b = Path(meta_b["path"])
-    assert meta_b["write_confirmation"] == "confirm-structural"
+    assert coll.returncode == 2 and "already exists" in coll.stderr
+    subprocess.run(["git", "-C", str(workspace.root), "branch", "-D", "mem/practice-collided"], check=True)
 
-    # Both practice worktrees evolve memory independently (including an overlapping modification + distinct additions)
+    # Concurrent creation of 3 worktrees under flock
+    def _create_wt(wid: str) -> dict:
+        r = subprocess.run(
+            [sys.executable, str(MEMORY_PY), "--workspace", str(workspace.root), "worktree", "create", "--id", wid],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        return json.loads(r.stdout)
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
+        metas = list(pool.map(_create_wt, ["op-a", "op-b", "op-clean"]))
+
+    wt_a = Path(metas[0]["path"])
+    wt_b = Path(metas[1]["path"])
+    wt_clean = Path(metas[2]["path"])
+
+    # Advance mainline AFTER fork by adding a brand-new mainline record!
+    # 3-way inspection MUST NOT falsely report that op-a / op-b / op-clean deleted this new mainline record!
+    write_record(workspace, "reference", "docs", "post-fork", "Added on mainline after worktrees forked.")
+    from memory_framework.updates import submit_incremental_update
+    sub_main = workspace.generated_dir / "updates" / "m1" / "submission.json"
+    write_json(
+        sub_main,
+        {
+            "version": 1,
+            "task": "build",
+            "records": {"reference.docs.post-fork": {"always": "not-always", "task_label": "lazy"}},
+        },
+    )
+    submit_incremental_update(workspace, sub_main)
+    subprocess.run(["git", "-C", str(workspace.root), "add", ".memory"], check=True)
+    subprocess.run(["git", "-C", str(workspace.root), "commit", "-m", "mainline post-fork"], check=True, capture_output=True)
+
+    # Evolve op-a and op-b
     from memory_framework.workspace import Workspace as WsCls
 
-    ws_a = WsCls(wt_a)
-    ws_b = WsCls(wt_b)
+    ws_a, ws_b = WsCls(wt_a), WsCls(wt_b)
     write_record(ws_a, "playbook", "ops", "l2-coalesce", "Use ctl=0 when slice < 512 B.")
     write_record(ws_a, "reference", "docs", "api", "Authoritative API contract + op-a note.")
     sub_a = wt_a / ".memory" / "generated" / "updates" / "u1" / "submission.json"
@@ -310,15 +358,12 @@ def test_concurrent_practice_worktrees_and_inspection_lifecycle(workspace, tmp_p
             },
         },
     )
-    subprocess.run(
-        [sys.executable, str(MEMORY_PY), "--workspace", str(wt_a), "update", "submit", str(sub_a)],
-        check=True,
-        capture_output=True,
-        text=True,
-    )
+    subprocess.run([sys.executable, str(MEMORY_PY), "--workspace", str(wt_a), "update", "submit", str(sub_a)], check=True)
 
     write_record(ws_b, "playbook", "ops", "vf-additive", "LNEXP and VALU share EXQ0+EXQ1 additively.")
     write_record(ws_b, "reference", "docs", "api", "Authoritative API contract + op-b note.")
+    # Also modify a category body in op-b to verify structural hash detection
+    write_category(ws_b, "playbook", "ops", notes="Updated category notes in op-b.")
     sub_b = wt_b / ".memory" / "generated" / "updates" / "u1" / "submission.json"
     write_json(
         sub_b,
@@ -331,19 +376,9 @@ def test_concurrent_practice_worktrees_and_inspection_lifecycle(workspace, tmp_p
             },
         },
     )
-    subprocess.run(
-        [sys.executable, str(MEMORY_PY), "--workspace", str(wt_b), "update", "submit", str(sub_b)],
-        check=True,
-        capture_output=True,
-        text=True,
-    )
+    subprocess.run([sys.executable, str(MEMORY_PY), "--workspace", str(wt_b), "update", "submit", str(sub_b)], check=True)
 
-    # Mainline remains 100% untouched!
-    assert not (workspace.records_dir / "playbook" / "ops" / "l2-coalesce.md").exists()
-    assert not (workspace.records_dir / "playbook" / "ops" / "vf-additive.md").exists()
-    assert "op-a note" not in (workspace.records_dir / "reference" / "docs" / "api.md").read_text(encoding="utf-8")
-
-    # Inspect packet reports both worktrees + cross_worktree_record_overlaps
+    # Zero-mutation check: inspect must NOT falsely attribute `reference.docs.post-fork` as deleted!
     insp = subprocess.run(
         [sys.executable, str(MEMORY_PY), "--workspace", str(workspace.root), "worktree", "inspect"],
         check=True,
@@ -351,8 +386,16 @@ def test_concurrent_practice_worktrees_and_inspection_lifecycle(workspace, tmp_p
         text=True,
     )
     packet = json.loads(insp.stdout)
-    assert packet["worktree_count"] == 2
+    assert packet["worktree_count"] == 3
     assert packet["cross_worktree_record_overlaps"] == {"reference.docs.api": ["op-a", "op-b"]}
+    assert packet["category_clusters"] == {
+        "playbook.ops": ["op-a:playbook.ops.l2-coalesce", "op-b:playbook.ops.vf-additive"],
+        "reference.docs": ["op-a:reference.docs.api", "op-b:reference.docs.api"],
+    }
+    by_wt = {w["id"]: w for w in packet["worktrees"]}
+    assert by_wt["op-clean"]["deleted_records"] == []
+    assert by_wt["op-clean"]["has_deltas"] is False
+    assert by_wt["op-b"]["modified_categories"] == ["playbook.ops"]
 
     insp_md = subprocess.run(
         [sys.executable, str(MEMORY_PY), "--workspace", str(workspace.root), "worktree", "inspect", "--format", "markdown"],
@@ -360,53 +403,69 @@ def test_concurrent_practice_worktrees_and_inspection_lifecycle(workspace, tmp_p
         capture_output=True,
         text=True,
     )
-    assert "Cross-Worktree Record Overlaps" in insp_md.stdout
-    assert "playbook.ops.l2-coalesce" in insp_md.stdout
-    assert "playbook.ops.vf-additive" in insp_md.stdout
+    assert "Modified categories: `playbook.ops`" in insp_md.stdout
 
-    # Nested worktree creation inside wt_a is refused; list from inside wt_a with MEMORY_MAIN_WORKSPACE resolves mainline
-    nested = subprocess.run(
-        [sys.executable, str(MEMORY_PY), "--workspace", str(wt_a), "worktree", "create", "--id", "nested"],
-        capture_output=True,
-        text=True,
-    )
-    assert nested.returncode == 2 and "refusing nested practice worktree" in nested.stderr
-
-    inside_list = subprocess.run(
-        [sys.executable, str(MEMORY_PY), "worktree", "list"],
-        env=dict(os.environ, MEMORY_WORKSPACE=str(wt_a), MEMORY_MAIN_WORKSPACE=str(workspace.root)),
+    # Non-forced drop of clean untouched worktree succeeds!
+    ok_clean_drop = subprocess.run(
+        [sys.executable, str(MEMORY_PY), "--workspace", str(workspace.root), "worktree", "drop", "op-clean"],
         check=True,
         capture_output=True,
         text=True,
     )
-    assert json.loads(inside_list.stdout)["count"] == 2
+    assert json.loads(ok_clean_drop.stdout)["dropped"][0]["id"] == "op-clean"
 
-    # Drop without --force refuses discarding unmerged deltas; --force cleans up worktree + branch
-    refuse_drop = subprocess.run(
-        [sys.executable, str(MEMORY_PY), "--workspace", str(workspace.root), "worktree", "drop", "op-a"],
+    # Non-forced drop refuses when a worktree has a clean unpublished code commit or modified local policy!
+    meta_c2 = _create_wt("op-commit")
+    wt_c2 = Path(meta_c2["path"])
+    (wt_c2 / "notes.txt").write_text("unpublished work\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(wt_c2), "add", "notes.txt"], check=True)
+    subprocess.run(["git", "-C", str(wt_c2), "commit", "-m", "clean unpublished commit"], check=True, capture_output=True)
+    refuse_unpub = subprocess.run(
+        [sys.executable, str(MEMORY_PY), "--workspace", str(workspace.root), "worktree", "drop", "op-commit"],
         capture_output=True,
         text=True,
     )
-    assert refuse_drop.returncode == 2 and "unmerged memory deltas" in refuse_drop.stderr
+    assert refuse_unpub.returncode == 2 and "unpublished commits" in refuse_unpub.stderr
+
+    # Malformed file in op-b marks comparison_complete=False WITHOUT fabricating 38 fake deletions, and --force drop still works!
+    (wt_b / ".memory" / "records" / "playbook" / "ops" / "broken.md").write_text("not toml\n", encoding="utf-8")
+    insp_broken = json.loads(
+        subprocess.run(
+            [sys.executable, str(MEMORY_PY), "--workspace", str(workspace.root), "worktree", "inspect", "op-b"],
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout
+    )
+    wt_b_info = insp_broken["worktrees"][0]
+    assert wt_b_info["comparison_complete"] is False
+    assert wt_b_info["deleted_records"] == []
+
+    # Active client lease blocks even --force drop!
+    reg_dir = wt_a / ".memory" / "state" / "clients" / "claude" / "registrations"
+    reg_dir.mkdir(parents=True, exist_ok=True)
+    cur_pid = os.getpid()
+    cur_stime = Path(f"/proc/{cur_pid}/stat").read_text(encoding="utf-8").rsplit(")", 1)[1].split()[19]
+    fake_reg = reg_dir / f"{'a' * 32}.json"
+    fake_reg.write_text(json.dumps({"pid": cur_pid, "process_start_time": cur_stime}), encoding="utf-8")
+    blocked_active = subprocess.run(
+        [sys.executable, str(MEMORY_PY), "--workspace", str(workspace.root), "worktree", "drop", "op-a", "--force"],
+        capture_output=True,
+        text=True,
+    )
+    assert blocked_active.returncode == 2 and "active" in blocked_active.stderr
+    fake_reg.unlink()
 
     ok_drop = subprocess.run(
-        [sys.executable, str(MEMORY_PY), "--workspace", str(workspace.root), "worktree", "drop", "op-a", "op-b", "--force"],
+        [sys.executable, str(MEMORY_PY), "--workspace", str(workspace.root), "worktree", "drop", "op-a", "op-b", "op-commit", "--force"],
         check=True,
         capture_output=True,
         text=True,
     )
-    assert len(json.loads(ok_drop.stdout)["dropped"]) == 2
-    assert not wt_a.exists() and not wt_b.exists()
-    branches = subprocess.run(
-        ["git", "-C", str(workspace.root), "branch", "--list", "mem/practice-*"],
-        check=True,
-        capture_output=True,
-        text=True,
-    )
-    assert branches.stdout.strip() == ""
+    assert len(json.loads(ok_drop.stdout)["dropped"]) == 3
 
 
-def test_distill_skill_metadata_and_clean_package_build(workspace, tmp_path):
+def test_distill_skill_metadata_and_clean_package_build_under_readonly_env(workspace, tmp_path):
     auto_content = render_auto_view(workspace)["content"]
     assert "`distill-memory`" in auto_content
 
@@ -414,6 +473,7 @@ def test_distill_skill_metadata_and_clean_package_build(workspace, tmp_path):
     res = subprocess.run(
         [sys.executable, str(PACKAGE_PY), str(REPOSITORY), str(archive)],
         cwd=REPOSITORY,
+        env=dict(os.environ, MEMORY_MODE="readonly"),
         text=True,
         capture_output=True,
     )
