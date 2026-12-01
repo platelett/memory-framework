@@ -53,6 +53,7 @@ VALUE_OPTIONS = {
     "--allowed-tools",
     "--append-system-prompt",
     "--append-system-prompt-file",
+    "--autocompact",
     "--betas",
     "--debug-file",
     "--disallowedTools",
