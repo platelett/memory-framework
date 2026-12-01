@@ -106,10 +106,11 @@ def test_usage_stats_never_writes_to_frozen_bank_or_portable_snapshot(workspace,
         complete_proposal(prop)
         apply_relabel(workspace, prop)
 
-    # 1. Portable snapshot MUST remain strictly write-free!
+    # 1. Portable snapshot MUST remain strictly write-free across the ENTIRE tree (including zero __pycache__!)
     from codex.snapshot import export_snapshot
     snap_dir = tmp_path / "snap"
     export_snapshot(workspace, "all-lazy", snap_dir)
+    before_tree = sorted(p.relative_to(snap_dir).as_posix() for p in snap_dir.rglob("*"))
     res_snap = subprocess.run(
         [sys.executable, str(snap_dir / "framework/scripts/load.py"), "--id", "playbook.build.recipe"],
         capture_output=True,
@@ -117,11 +118,49 @@ def test_usage_stats_never_writes_to_frozen_bank_or_portable_snapshot(workspace,
         check=False,
     )
     assert res_snap.returncode == 0, res_snap.stderr
-    assert not (snap_dir / ".memory" / "state").exists()
+    after_tree = sorted(p.relative_to(snap_dir).as_posix() for p in snap_dir.rglob("*"))
+    assert after_tree == before_tree, f"Portable snapshot mutated during cold load: {set(after_tree) - set(before_tree)}"
 
-    # 2. Frozen bank MUST remain strictly write-free!
+    # 2. Symlinked `.memory/state` MUST NOT be followed outside the bank!
+    outside = tmp_path / "outside_state"
+    outside.mkdir()
+    state_p = workspace.state_dir
+    if state_p.exists():
+        import shutil
+        shutil.rmtree(state_p)
+    state_p.symlink_to(outside)
+    res_sym = _run_py(LOADER, workspace.root, "--id", "playbook.build.recipe")
+    assert res_sym.returncode == 0, res_sym.stderr
+    assert list(outside.iterdir()) == []
+    state_p.unlink()
+
+    # 3. Frozen bank MUST remain strictly write-free!
     usage_log_path(workspace).unlink(missing_ok=True)
     (workspace.memory_dir / "FROZEN").write_text("frozen\n", encoding="utf-8")
     res_frz = _run_py(LOADER, workspace.root, "--id", "playbook.build.recipe")
     assert res_frz.returncode == 0, res_frz.stderr
     assert not usage_log_path(workspace).exists()
+
+
+def test_usage_stats_strict_task_and_exclude_local_filters(workspace):
+    write_record(workspace, "policy", "local", "machine", "LOCAL_BODY")
+    write_record(workspace, "playbook", "build", "recipe", "RECIPE_BODY")
+    for sharing in ("shared", "local"):
+        prop = prepare_relabel(workspace, scope="all", sharing=sharing)
+        complete_proposal(prop)
+        apply_relabel(workspace, prop)
+
+    _run_py(LOADER, workspace.root, "--id", "playbook.build.recipe", extra_env={"MEMORY_TASK": "all-lazy", "MEMORY_SESSION_ID": "s1"})
+    _run_py(LOADER, workspace.root, "--id", "playbook.build.recipe", extra_env={"MEMORY_TASK": "other-task", "MEMORY_SESSION_ID": "s2"})
+    _run_py(LOADER, workspace.root, "--id", "playbook.build.recipe", extra_env={"MEMORY_TASK": "", "MEMORY_SESSION_ID": "s3"})
+    _run_py(LOADER, workspace.root, "--id", "policy.local.machine", extra_env={"MEMORY_TASK": "all-lazy", "MEMORY_SESSION_ID": "s1"})
+
+    st = summarize_usage_stats(workspace, task_id="all-lazy", include_local=False)
+    assert st["hits"] == 1
+    assert st["distinct_sessions"] == 1
+    assert [r["id"] for r in st["top_loaded"]] == ["playbook.build.recipe"]
+
+    # Without --task, promote_candidates must stay empty (never recommend always-loaded records!)
+    st_all = summarize_usage_stats(workspace, task_id=None)
+    assert st_all["promote_candidates"] == []
+
