@@ -14,6 +14,7 @@ from pathlib import Path
 from claude.adapter import ClaudeAdapter
 from agy.terminal import LaunchCancelled, terminal_streams
 from memory_framework.errors import MemoryFrameworkError, ValidationError
+from memory_framework.modes import MEMORY_MAIN_WORKSPACE_ENV, MEMORY_MODE_ENV
 from memory_framework.preflight import ANNOTATION_CLASSIFIER_INSTRUCTIONS
 from memory_framework.rendering import render_auto_view
 from memory_framework.workspace import atomic_write_json, atomic_write_text
@@ -253,6 +254,11 @@ class AgyAdapter(ClaudeAdapter):
         environment["MEMORY_CLIENT"] = "agy"
         environment["MEMORY_WORKSPACE"] = str(self.workspace.root)
         environment["MEMORY_FRAMEWORK_ROOT"] = str(self.workspace.framework_root)
+        environment[MEMORY_MODE_ENV] = self.session_mode.env_value()
+        if self.session_mode.is_worktree and self.main_workspace_root is not None:
+            environment[MEMORY_MAIN_WORKSPACE_ENV] = str(self.main_workspace_root)
+        elif self.session_mode.kind == "mainline":
+            environment.pop(MEMORY_MAIN_WORKSPACE_ENV, None)
         if getattr(self, "_last_task_id", None):
             environment["MEMORY_TASK"] = str(self._last_task_id)
         environment.setdefault("MEMORY_SESSION_ID", uuid.uuid4().hex[:16])

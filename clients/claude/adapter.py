@@ -14,6 +14,13 @@ from pathlib import Path
 from typing import Iterator
 
 from memory_framework.errors import MemoryFrameworkError, ValidationError
+from memory_framework.modes import (
+    MEMORY_MAIN_WORKSPACE_ENV,
+    MEMORY_MODE_ENV,
+    SessionMode,
+    active_session_mode,
+    parse_session_mode,
+)
 from memory_framework.parsing import load_task_types
 from memory_framework.preflight import ANNOTATION_CLASSIFIER_INSTRUCTIONS, ensure_task_annotations
 from memory_framework.rendering import render_auto_view, render_task_view
@@ -48,8 +55,19 @@ class ClaudeAdapter:
         executable: str | None = None,
         launch_cwd: Path | None = None,
         effective_cwd: Path | None = None,
+        session_mode: SessionMode | str | None = None,
+        worktree_meta: dict[str, object] | None = None,
+        main_workspace_root: Path | None = None,
     ):
         self.workspace = workspace
+        if isinstance(session_mode, SessionMode):
+            self.session_mode = session_mode
+        elif session_mode is not None:
+            self.session_mode = parse_session_mode(session_mode)
+        else:
+            self.session_mode = active_session_mode()
+        self.worktree_meta = dict(worktree_meta or {})
+        self.main_workspace_root = main_workspace_root
         self.executable = executable or os.environ.get("MEMORY_CLAUDE_BIN", "claude")
         self.launch_cwd = (launch_cwd or Path.cwd()).expanduser().resolve()
         self.effective_cwd = (effective_cwd or self.launch_cwd).expanduser().resolve()
@@ -89,6 +107,7 @@ class ClaudeAdapter:
         ensure_task_annotations(
             self.workspace, task_id, classify=self._classify_annotations,
             client_name=self.client_name, max_attempts=max_attempts,
+            readonly=self.session_mode.is_readonly,
         )
 
     def _annotation_environment(self) -> dict[str, str]:
@@ -187,8 +206,11 @@ class ClaudeAdapter:
         launch_id = uuid.uuid4().hex
         return self.launches_dir / launch_id / "system-prompt.md"
 
-    def _register_prompt(self, output: Path) -> None:
-        self.workspace.assert_mutable("build Claude Code prompt")
+    def _register_prompt(self, output: Path, *, allow_readonly: bool = False) -> None:
+        if allow_readonly and self.session_mode.is_readonly:
+            self.workspace.assert_not_frozen("build Claude Code prompt")
+        else:
+            self.workspace.assert_mutable("build Claude Code prompt")
         launch_id = output.parent.name
         if output != self.launches_dir / launch_id / "system-prompt.md":
             raise ValidationError(f"invalid Claude Code launch artifact path: {output}")
@@ -273,13 +295,15 @@ class ClaudeAdapter:
         standard = load_task_types(self.workspace.tasks_dir)
         resolve_task(task_id, standard)
         output = self._new_launch_path()
-        self._register_prompt(output)
+        self._register_prompt(output, allow_readonly=True)
         try:
             result = render_task_view(
                 self.workspace,
                 task_id,
                 output_path=output,
                 write_manifest=False,
+                session_mode=self.session_mode.env_value(),
+                worktree_meta=self.worktree_meta,
             )
             if session_note.strip():
                 content = str(result["content"]) + (
@@ -435,6 +459,11 @@ class ClaudeAdapter:
         environment["MEMORY_CLIENT"] = "claude"
         environment["MEMORY_WORKSPACE"] = str(self.workspace.root)
         environment["MEMORY_FRAMEWORK_ROOT"] = str(self.workspace.framework_root)
+        environment[MEMORY_MODE_ENV] = self.session_mode.env_value()
+        if self.session_mode.is_worktree and self.main_workspace_root is not None:
+            environment[MEMORY_MAIN_WORKSPACE_ENV] = str(self.main_workspace_root)
+        elif self.session_mode.kind == "mainline":
+            environment.pop(MEMORY_MAIN_WORKSPACE_ENV, None)
         if getattr(self, "_last_task_id", None):
             environment["MEMORY_TASK"] = str(self._last_task_id)
         environment.setdefault("MEMORY_SESSION_ID", uuid.uuid4().hex[:16])

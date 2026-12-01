@@ -3,11 +3,15 @@ from __future__ import annotations
 import json
 import os
 import stat
+import sys
 import uuid
 from pathlib import Path
 from typing import Protocol
 
 from memory_framework.errors import ValidationError
+from memory_framework.modes import SessionMode, active_session_mode
+from memory_framework.workspace import Workspace, discover_workspace
+from memory_framework.worktrees import ensure_practice_worktree, resolve_main_workspace
 
 
 class ClientAdapter(Protocol):
@@ -117,3 +121,45 @@ def load_handoff(
         if "request" in value:
             raise ValidationError("continue routing handoff cannot repeat the request")
     return value
+
+
+def validate_session_mode_flags(
+    *,
+    explicit_mode: SessionMode | None,
+    raw: bool,
+    auto: bool,
+    list_tasks: bool,
+    snapshot: tuple[str, str] | None,
+) -> SessionMode:
+    if raw and explicit_mode is not None:
+        raise ValidationError("--mode cannot be combined with --raw")
+    if (list_tasks or snapshot is not None) and explicit_mode is not None and explicit_mode.kind != "mainline":
+        raise ValidationError("--mode applies to client sessions, not --list or --snapshot")
+    effective = explicit_mode if explicit_mode is not None else active_session_mode()
+    if effective.is_readonly and auto and not (list_tasks or snapshot is not None or raw):
+        raise ValidationError("--auto is not available in readonly mode; select --task TASK")
+    return effective
+
+
+def prepare_session_workspace(
+    session_mode: SessionMode,
+    *,
+    framework_root: Path,
+    list_tasks: bool = False,
+    snapshot: tuple[str, str] | None = None,
+) -> tuple[Workspace, SessionMode, dict[str, object], Path | None]:
+    if list_tasks or snapshot is not None:
+        ws = Workspace(discover_workspace(), framework_root=framework_root)
+        return ws, SessionMode("mainline", None), {}, None
+    if session_mode.is_worktree:
+        main_ws = resolve_main_workspace(None, framework_root=framework_root)
+        wt_ws, meta = ensure_practice_worktree(main_ws, session_mode.worktree_id)
+        resolved = SessionMode("worktree", str(meta["id"]))
+        print(
+            f"Practice memory worktree: {meta['id']} ({meta['branch']}) -> {wt_ws.root}",
+            file=sys.stderr,
+            flush=True,
+        )
+        return wt_ws, resolved, meta, main_ws.root
+    ws = Workspace(discover_workspace(), framework_root=framework_root)
+    return ws, session_mode, {}, None

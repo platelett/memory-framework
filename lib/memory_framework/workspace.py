@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Iterator
 
 from .errors import ValidationError
+from .modes import active_session_mode
 from memory_protocol import DATA_PROTOCOL, bank_manifest, framework_manifest
 from memory_protocol import discover_workspace as _discover_workspace
 
@@ -104,16 +105,23 @@ class Workspace:
         raise ValidationError(f"unknown sharing scope: {sharing}")
 
     @property
-    def freeze_sentinels(self) -> tuple[Path, Path]:
+    def freeze_sentinels(self) -> tuple[Path, ...]:
         return (self.memory_dir / "FROZEN",)
 
-    def assert_mutable(self, operation: str) -> None:
+    def assert_not_frozen(self, operation: str) -> None:
         self.assert_compatible()
         for sentinel in self.freeze_sentinels:
             if sentinel.exists() or sentinel.is_symlink():
                 raise ValidationError(
                     f"workspace is frozen; refusing to {operation}: {sentinel}"
                 )
+
+    def assert_mutable(self, operation: str) -> None:
+        self.assert_not_frozen(operation)
+        if active_session_mode().is_readonly:
+            raise ValidationError(
+                f"memory session is read-only (MEMORY_MODE=readonly); refusing to {operation}"
+            )
 
     def ensure_private_runtime_directory(self, path: Path) -> None:
         resolved = path.expanduser().resolve()
@@ -145,7 +153,9 @@ class Workspace:
             self.assert_mutable("lock annotations for mutation")
         lock_path = self.state_dir / "annotations.lock"
         if not lock_path.exists():
-            if any(path.exists() or path.is_symlink() for path in self.freeze_sentinels):
+            if any(path.exists() or path.is_symlink() for path in self.freeze_sentinels) or (
+                not mutable and active_session_mode().is_readonly
+            ):
                 yield
                 return
             self.state_dir.mkdir(parents=True, exist_ok=True)
@@ -164,6 +174,10 @@ class Workspace:
 
 def initialize_bank(root: Path | str) -> Workspace:
     """Create data only. Never replace or infer the format of an existing bank."""
+    if active_session_mode().is_readonly:
+        raise ValidationError(
+            "memory session is read-only (MEMORY_MODE=readonly); refusing to initialize memory bank"
+        )
     target = Path(root).expanduser().resolve()
     try:
         framework_manifest(FRAMEWORK_ROOT)

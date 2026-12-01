@@ -13,12 +13,12 @@ FRAMEWORK_ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(FRAMEWORK_ROOT / "lib"))
 sys.path.insert(0, str(FRAMEWORK_ROOT / "clients"))
 
-from base import load_handoff  # noqa: E402
+from base import load_handoff, prepare_session_workspace, validate_session_mode_flags  # noqa: E402
 from agy.adapter import AgyAdapter, default_executable  # noqa: E402
 from agy.snapshot import export_snapshot  # noqa: E402
 from agy.terminal import LaunchCancelled, terminal_streams  # noqa: E402
 from memory_framework.errors import MemoryFrameworkError, ValidationError  # noqa: E402
-from memory_framework.workspace import Workspace, discover_workspace  # noqa: E402
+from memory_framework.modes import SessionMode, parse_session_mode  # noqa: E402
 
 
 UTILITY_COMMANDS = {
@@ -32,6 +32,7 @@ VALUE_OPTIONS = {
     "--prompt", "--prompt-interactive", "-i",
 }
 PROMPT_OPTIONS = {"--print", "-p", "--prompt", "--prompt-interactive", "-i"}
+NATIVE_AGY_MODES = {"accept-edits", "auto", "plan"}
 
 
 def native_options(arguments):
@@ -61,6 +62,7 @@ class MemoryArguments:
     snapshot: tuple[str, str] | None = None
     include_local: bool = False
     accept_limitations: bool = False
+    session_mode: SessionMode | None = None
 
 
 def _parse_memory_arguments(argv: list[str]) -> MemoryArguments:
@@ -68,6 +70,7 @@ def _parse_memory_arguments(argv: list[str]) -> MemoryArguments:
     raw = auto = list_tasks = include_local = accept_limitations = False
     task: str | None = None
     snapshot: tuple[str, str] | None = None
+    session_mode: SessionMode | None = None
     index = 0
     while index < len(argv):
         argument = argv[index]
@@ -84,6 +87,21 @@ def _parse_memory_arguments(argv: list[str]) -> MemoryArguments:
             list_tasks = True
         elif argument == "--include-local":
             include_local = True
+        elif argument in {"--mode", "--memory-mode"} or argument.startswith(("--mode=", "--memory-mode=")):
+            is_explicit_mem_flag = argument == "--memory-mode" or argument.startswith("--memory-mode=")
+            if "=" in argument:
+                raw_mode = argument.split("=", 1)[1]
+                next_idx = index
+            else:
+                if index + 1 >= len(argv):
+                    raise ValidationError(f"{argument} requires a value")
+                raw_mode = argv[index + 1]
+                next_idx = index + 1
+            if not is_explicit_mem_flag and raw_mode in NATIVE_AGY_MODES:
+                remaining.extend(argv[index:])
+                break
+            session_mode = parse_session_mode(raw_mode)
+            index = next_idx
         elif argument == "--task" or argument.startswith("--task="):
             if argument == "--task":
                 index += 1
@@ -119,6 +137,7 @@ def _parse_memory_arguments(argv: list[str]) -> MemoryArguments:
         snapshot=snapshot,
         include_local=include_local,
         accept_limitations=accept_limitations,
+        session_mode=session_mode,
     )
 
 
@@ -246,7 +265,7 @@ def _run_selected_task(
     adapter.confirm_launch(task_id, continuation=_is_continuation(arguments))
     adapter.ensure_task_annotations(task_id)
     prompt_path = adapter.build_task_prompt(task_id)
-    if task_id in adapter.available_routing_tasks():
+    if not adapter.session_mode.is_readonly and task_id in adapter.available_routing_tasks():
         adapter.remember_selection(task_id, directory_hint=str(adapter.effective_cwd))
     _run_prompt(adapter, prompt_path, arguments)
 
@@ -326,20 +345,35 @@ def _run_auto(adapter: AgyAdapter, arguments: list[str]) -> None:
 def main(argv: list[str] | None = None) -> int:
     try:
         memory = _parse_memory_arguments(list(sys.argv[1:] if argv is None else argv))
+        effective_mode = validate_session_mode_flags(
+            explicit_mode=memory.session_mode,
+            raw=memory.raw,
+            auto=memory.auto,
+            list_tasks=memory.list_tasks,
+            snapshot=memory.snapshot,
+        )
         if memory.raw or (
-            not any((memory.auto, memory.task, memory.list_tasks, memory.snapshot))
+            not any((memory.auto, memory.task, memory.list_tasks, memory.snapshot, memory.session_mode))
             and _is_utility(memory.remaining)
         ):
             _exec_passthrough(memory.remaining)
             return 0
 
         os.umask(0o077)
-        workspace = Workspace(discover_workspace())
+        workspace, resolved_mode, worktree_meta, main_ws_root = prepare_session_workspace(
+            effective_mode,
+            framework_root=FRAMEWORK_ROOT,
+            list_tasks=memory.list_tasks,
+            snapshot=memory.snapshot,
+        )
         process_cwd = Path.cwd().resolve()
         adapter = AgyAdapter(
             workspace,
             launch_cwd=process_cwd,
             effective_cwd=process_cwd,
+            session_mode=resolved_mode,
+            worktree_meta=worktree_meta,
+            main_workspace_root=main_ws_root,
         )
         adapter.accept_limitations = memory.accept_limitations
         if memory.remaining and not memory.remaining[0].startswith("-") and memory.remaining[0] not in UTILITY_COMMANDS:
@@ -374,6 +408,8 @@ def main(argv: list[str] | None = None) -> int:
             if mode == "task":
                 _run_selected_task(adapter, selection, memory.remaining)
                 return 0
+            if resolved_mode.is_readonly:
+                raise ValidationError("--auto is not available in readonly mode; select --task TASK")
         if unsupported is not None:
             raise ValidationError(
                 f"cannot verify Auto-memory injection for {unsupported}; "

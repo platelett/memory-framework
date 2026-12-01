@@ -12,7 +12,7 @@ def validate_workspace(workspace: Workspace, *, require_complete: bool = True) -
     config = resolve_write_confirmation(workspace, include_local=True)
     categories = load_categories(workspace.categories_dir)
     records, tasks, matrices = load_annotation_snapshot(workspace)
-    for name in ("normal.md", "auto.md", "snapshot.md"):
+    for name in ("normal.md", "auto.md", "snapshot.md", "readonly.md"):
         path = workspace.instructions_dir / name
         if not path.is_file() or not path.read_text(encoding="utf-8").strip():
             raise ValidationError(f"required instruction file is missing or empty: {path}")

@@ -79,10 +79,16 @@ python3 scripts/memory.py update submit "$MEMORY_WORKSPACE/.memory/generated/upd
 python3 scripts/memory.py relabel prepare --scope pending --sharing shared
 python3 scripts/memory.py relabel apply "$MEMORY_WORKSPACE/.memory/generated/relabel/<id>/proposal.json"
 python3 scripts/memory.py stats --task all-lazy # summarize passive load/reload/render telemetry
+python3 scripts/memory.py worktree create --id wave1-op01
+python3 scripts/memory.py worktree list
+python3 scripts/memory.py worktree inspect --format markdown
+python3 scripts/memory.py worktree drop wave1-op01 --force
 python3 tools/adherence_acceptance.py # real-model Policy behavior check
 
 bin/memory-codex                 # select a Memory task, then start Codex
 bin/memory-codex --task all-lazy
+bin/memory-codex --mode readonly --task all-lazy exec "benchmark-only run"
+bin/memory-codex --mode worktree=wave1-op01 --task all-lazy
 bin/memory-codex --auto "request" # --auto is a pure flag
 bin/memory-codex --raw exec "request" # exact Codex passthrough
 bin/memory-codex resume            # choose Memory task, then Codex session
@@ -91,6 +97,8 @@ bin/memory-codex --snapshot all-lazy /path/to/new-snapshot
 
 bin/memory-claude                # same task selector for Claude Code
 bin/memory-claude --task all-lazy
+bin/memory-claude --mode readonly --task all-lazy -p "benchmark-only run"
+bin/memory-claude --mode worktree=wave1-op01 --task all-lazy
 bin/memory-claude --auto "request"
 bin/memory-claude --raw --print "request"
 bin/memory-claude --version       # automatic utility passthrough; no --raw needed
@@ -99,12 +107,22 @@ bin/memory-claude --snapshot all-lazy /path/to/new-claude-snapshot
 
 bin/memory-agy                   # task selector, then explicit startup confirmation
 bin/memory-agy --task all-lazy
+bin/memory-agy --mode readonly --task all-lazy --accept-limitations -p "benchmark-only run"
+bin/memory-agy --mode worktree=wave1-op01 --task all-lazy --accept-limitations -p "practice run"
 bin/memory-agy --auto "request"
 bin/memory-agy --task all-lazy --accept-limitations -p "request"
 bin/memory-agy --task all-lazy --conversation SESSION_ID
 bin/memory-agy --raw --agent my-agent
 bin/memory-agy --snapshot all-lazy /path/to/new-agy-snapshot
 ```
+
+### Session modes (`mainline`, `readonly`, `worktree`)
+
+All three launchers (`memory-codex`, `memory-claude`, `memory-agy`) accept `--mode <mode>` (or `--memory-mode <mode>` / `MEMORY_MODE`):
+
+- `mainline` (default): injects `instructions/common.md` + `instructions/normal.md` and operates directly on the mainline `.memory/` bank under its active `write_confirmation` policy.
+- `readonly`: designed for frozen benchmark arenas and pure consumption runs. Injects `instructions/readonly.md` (preserving `Policy > Reference > Playbook` authority and `load.py` retrieval while omitting built-in memory stewardship and maintenance prompts), skips annotation preflight/preference/telemetry writes, and sets `MEMORY_MODE=readonly` so mutating `memory.py` subcommands fail closed without writing a `.memory/FROZEN` sentinel into the bank.
+- `worktree` or `worktree=<id>`: creates or reattaches an isolated Git worktree under `.memory/state/worktrees/<id>` on branch `mem/practice-<id>`, seeds machine-local policies/annotations, defaults sandbox `config.local.json` to `confirm-structural`, and redirects `MEMORY_WORKSPACE` to that sandbox (recording the parent bank in `MEMORY_MAIN_WORKSPACE`). Concurrent or multi-step practice sessions can evolve `.memory/` freely without lock contention or mainline drift; afterward, an agent runs the `distill-memory` skill (`skills/distill-memory/SKILL.md`) over `memory.py worktree inspect` output to verify, deduplicate, and synthesize durable lessons into mainline before `memory.py worktree drop`.
 
 ### Antigravity startup confirmation
 

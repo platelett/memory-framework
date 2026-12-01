@@ -10,6 +10,7 @@ from .annotations import coverage_issues, load_annotation_snapshot
 from .errors import MemoryFrameworkError, PublicationError, ValidationError
 from .models import CoverageIssue, TaskType
 from .migrations import bind_approved_task_versions
+from .modes import active_session_mode
 from .relabel import CLASSIFICATION_GUIDANCE, apply_relabel, prepare_relabel
 from .tasking import resolve_task
 from .workspace import Workspace, atomic_write_json
@@ -34,8 +35,18 @@ def ensure_task_annotations(
     classify: Callable[[str, dict[str, object]], tuple[int, dict[str, object] | None]],
     client_name: str,
     max_attempts: int = 3,
+    readonly: bool = False,
 ) -> None:
     """Own publication in the framework; leave semantic classification to the launching client."""
+    if readonly or active_session_mode().is_readonly:
+        _, issues = relevant_task_issues(workspace, task_id)
+        if issues:
+            details = "\n".join(f"- {issue.describe()}" for issue in issues)
+            raise ValidationError(
+                "readonly memory session cannot run annotation preflight; "
+                "ensure annotations are fresh in mainline first:\n" + details
+            )
+        return
     for attempt in range(1, max_attempts + 1):
         try:
             preflight = prepare_annotation_preflight(workspace, task_id)

@@ -25,6 +25,14 @@ from memory_framework.stats import reset_usage_stats, summarize_usage_stats  # n
 from memory_framework.updates import submit_incremental_update  # noqa: E402
 from memory_framework.validation import validate_workspace  # noqa: E402
 from memory_framework.workspace import Workspace, discover_workspace, initialize_bank  # noqa: E402
+from memory_framework.worktrees import (  # noqa: E402
+    drop_practice_worktrees,
+    ensure_practice_worktree,
+    inspect_practice_worktrees,
+    list_practice_worktrees,
+    render_inspect_markdown,
+    resolve_main_workspace,
+)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -86,6 +94,24 @@ def build_parser() -> argparse.ArgumentParser:
     stats_cmd.add_argument("--promote-threshold", type=int, default=3, help="load count threshold to flag lazy records for eager promotion")
     stats_cmd.add_argument("--exclude-local", action="store_true")
     stats_cmd.add_argument("--reset", action="store_true", help="clear local usage telemetry log (.memory/state/usage.jsonl)")
+
+    wt_cmd = commands.add_parser("worktree", help="manage isolated practice memory worktrees for distillation")
+    wt_commands = wt_cmd.add_subparsers(dest="worktree_command", required=True)
+    wt_create = wt_commands.add_parser("create", help="create or attach a practice memory worktree")
+    wt_create.add_argument("--id", dest="worktree_id", default=None, help="stable worktree ID (auto-generated if omitted)")
+    wt_create.add_argument(
+        "--write-confirmation",
+        default="confirm-structural",
+        choices=WRITE_CONFIRMATION_MODES,
+        help="local write_confirmation policy inside the practice worktree (default: confirm-structural)",
+    )
+    wt_commands.add_parser("list", help="list active practice memory worktrees and delta counts")
+    wt_inspect = wt_commands.add_parser("inspect", help="emit a zero-mutation distillation diff packet vs mainline")
+    wt_inspect.add_argument("ids", nargs="*", help="optional worktree IDs to inspect (default: all)")
+    wt_inspect.add_argument("--format", choices=("json", "markdown"), default="json")
+    wt_drop = wt_commands.add_parser("drop", help="remove consumed practice memory worktrees and branches")
+    wt_drop.add_argument("ids", nargs="+", help="worktree IDs to remove")
+    wt_drop.add_argument("--force", action="store_true", help="discard even if unmerged memory deltas remain")
     return parser
 
 
@@ -97,6 +123,28 @@ def main(argv: list[str] | None = None) -> int:
             root = discover_workspace(args.workspace, allow_missing=True)
             workspace = initialize_bank(root)
             print(json.dumps({"workspace": str(workspace.root), "protocol": workspace.bank_manifest}))
+            return 0
+        if args.command == "worktree":
+            main_ws = resolve_main_workspace(args.workspace, framework_root=FRAMEWORK_ROOT)
+            if args.worktree_command == "create":
+                _, meta = ensure_practice_worktree(
+                    main_ws,
+                    args.worktree_id,
+                    write_confirmation=args.write_confirmation,
+                )
+                print(json.dumps(meta, ensure_ascii=False, indent=2, sort_keys=True))
+            elif args.worktree_command == "list":
+                result = list_practice_worktrees(main_ws)
+                print(json.dumps(result, ensure_ascii=False, indent=2, sort_keys=True))
+            elif args.worktree_command == "inspect":
+                packet = inspect_practice_worktrees(main_ws, args.ids or None)
+                if args.format == "markdown":
+                    sys.stdout.write(render_inspect_markdown(packet))
+                else:
+                    print(json.dumps(packet, ensure_ascii=False, indent=2, sort_keys=True))
+            else:
+                result = drop_practice_worktrees(main_ws, args.ids, force=args.force)
+                print(json.dumps(result, ensure_ascii=False, indent=2, sort_keys=True))
             return 0
         workspace = Workspace(discover_workspace(args.workspace))
         if args.command == "validate":

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import shlex
 from pathlib import Path
@@ -14,6 +15,7 @@ from .annotations import (
 from .config import render_write_confirmation_rule, resolve_write_confirmation
 from .errors import ValidationError
 from .models import CoverageIssue, MemoryRecord, TaskType
+from .modes import MEMORY_MAIN_WORKSPACE_ENV, active_session_mode, parse_session_mode
 from .parsing import load_task_types
 from .tasking import resolve_task
 from .workspace import (
@@ -170,8 +172,17 @@ def render_task_view(
     include_local: bool = True,
     output_path: Path | None = None,
     write_manifest: bool = True,
+    session_mode: str | None = None,
+    worktree_meta: dict[str, object] | None = None,
 ) -> dict[str, object]:
-    workspace.assert_mutable("render a task view")
+    effective_mode = parse_session_mode(session_mode) if session_mode is not None else active_session_mode()
+    if effective_mode.is_readonly:
+        if output_path is None or write_manifest:
+            workspace.assert_mutable("render a persistent task view")
+        else:
+            workspace.assert_not_frozen("render a task view")
+    else:
+        workspace.assert_mutable("render a task view")
     records, standard_tasks, matrices = load_annotation_snapshot(workspace)
     task = resolve_task(task_id, standard_tasks)
     issues = coverage_issues(records, standard_tasks, matrices)
@@ -220,9 +231,29 @@ def render_task_view(
     _check_record_keys(loaded + lazy)
     loaded_markdown, _ = _render_loaded(loaded)
     lazy_markdown = _render_lazy(lazy)
+    if effective_mode.is_readonly:
+        instruction_parts = [
+            _read_instruction(workspace, "readonly.md", include_local=include_local),
+        ]
+    else:
+        instruction_parts = [
+            _read_instruction(workspace, "common.md", include_local=include_local),
+            _read_instruction(workspace, "normal.md", include_local=include_local),
+        ]
+        if effective_mode.is_worktree:
+            wt_id = str((worktree_meta or {}).get("id") or effective_mode.worktree_id or workspace.root.name)
+            wt_branch = str((worktree_meta or {}).get("branch") or f"mem/practice-{wt_id}")
+            main_ws = str((worktree_meta or {}).get("main_workspace") or os.environ.get(MEMORY_MAIN_WORKSPACE_ENV) or "")
+            origin_clause = f" (forked from mainline `{main_ws}`)" if main_ws else ""
+            instruction_parts.append(
+                "# Practice memory worktree\n\n"
+                f"This session operates on an isolated practice memory worktree (`{wt_id}` on branch `{wt_branch}`) "
+                f"at `{workspace.root}`{origin_clause}.\n"
+                "Submit durable, evidence-backed discoveries directly to this sandbox via `memory.py update submit`; "
+                "mainline `.memory` remains untouched until explicit distillation via the `distill-memory` skill."
+            )
     parts = [
-        _read_instruction(workspace, "common.md", include_local=include_local),
-        _read_instruction(workspace, "normal.md", include_local=include_local),
+        *instruction_parts,
         "# Active task type\n\n" + task.description_markdown().strip(),
         "# Materialized memory\n\n"
         + (_record_loader_hint(workspace.framework_root / "scripts" / "load.py", include_local=include_local, workspace_root=workspace.root) if loaded else "")
@@ -277,7 +308,7 @@ def render_task_view(
             should_log_render = True
         except ValueError:
             should_log_render = False
-    if should_log_render:
+    if should_log_render and not effective_mode.is_readonly:
         from .stats import record_render_event
 
         record_render_event(
