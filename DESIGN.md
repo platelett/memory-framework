@@ -888,9 +888,17 @@ On agy 1.5.22 with a three-record bank, hooks loaded from a workspace `.agents/h
   the tool error; the model called again with `Memory-Task: none`, and that child received
   no injection.
 
-Not run against the real client: installation through `agy plugin install` into the global
-plugin root (tests use a stand-in; the plugin directory passes `agy plugin validate
---strict`), the `Subagents` list form, Auto handoff, and interactive (TUI) sessions.
+On agy 1.5.23 with the plugin installed by `memory-agy --install-plugin` into the global plugin
+root, no workspace hooks, and the launcher run as a user would run it:
+
+- the `-p` conversation answered two questions from eager records without a tool;
+- it started two subagents in one turn, one with `Memory-Task: all-eager` and one with
+  `Memory-Task: none`; an assignment was recorded for each, the first answered from an eager
+  record without a tool, and the second answered its prompt.
+
+Not run against the real client: the `Subagents` list form (asked to use it, the model on
+1.5.23 reported that `invoke_subagent` offers only single-subagent fields and made two calls
+instead), Auto handoff, and interactive (TUI) sessions.
 
 #### Annotation classifier
 
