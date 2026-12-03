@@ -4,6 +4,10 @@ bin/memory-agy
 clients/agy/__init__.py
 clients/agy/adapter.py
 clients/agy/cli.py
+clients/agy/hooks.py
+clients/agy/plugin/hook.sh
+clients/agy/plugin/hooks.json
+clients/agy/plugin/plugin.json
 clients/agy/snapshot.py
 clients/agy/terminal.py
 clients/base.py

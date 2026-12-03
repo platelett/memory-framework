@@ -22,7 +22,7 @@ from base import (  # noqa: E402
     reject_misplaced_memory_flags,
     validate_session_mode_flags,
 )
-from agy.adapter import AgyAdapter, default_executable  # noqa: E402
+from agy.adapter import AgyAdapter, HookPlugin, default_executable  # noqa: E402
 from agy.snapshot import export_snapshot  # noqa: E402
 from agy.terminal import LaunchCancelled, terminal_streams  # noqa: E402
 from memory_framework.errors import MemoryFrameworkError, ValidationError  # noqa: E402
@@ -68,14 +68,16 @@ class MemoryArguments:
     list_tasks: bool = False
     snapshot: tuple[str, str] | None = None
     include_local: bool = False
-    accept_limitations: bool = False
+    preflight: str | None = None
+    install_plugin: bool = False
     session_mode: SessionMode | None = None
 
 
 def _parse_memory_arguments(argv: list[str]) -> MemoryArguments:
     remaining: list[str] = []
-    raw = auto = list_tasks = include_local = accept_limitations = False
+    raw = auto = list_tasks = include_local = install_plugin = False
     task: str | None = None
+    preflight: str | None = None
     snapshot: tuple[str, str] | None = None
     session_mode: SessionMode | None = None
     index = 0
@@ -85,12 +87,26 @@ def _parse_memory_arguments(argv: list[str]) -> MemoryArguments:
             remaining.extend(argv[index:])
             break
         if argument == "--accept-limitations":
-            accept_limitations = True
+            # Accepted for scripts written for the custom-agent adapter, which
+            # required it. The hook adapter has no startup confirmation.
+            pass
         elif argument == "--raw":
             raw = True
-            if session_mode is None and not any((auto, task, list_tasks, snapshot, include_local, accept_limitations)):
+            if session_mode is None and not any((auto, task, list_tasks, snapshot, include_local, preflight, install_plugin)):
                 remaining.extend(argv[index + 1 :])
                 break
+        elif argument == "--install-plugin":
+            install_plugin = True
+        elif argument == "--preflight" or argument.startswith("--preflight="):
+            if argument == "--preflight":
+                index += 1
+                if index >= len(argv):
+                    raise ValidationError("--preflight requires a task ID")
+                preflight = argv[index]
+            else:
+                preflight = argument.split("=", 1)[1]
+            if not preflight:
+                raise ValidationError("--preflight requires a task ID")
         elif argument == "--auto":
             auto = True
         elif argument == "--list":
@@ -136,10 +152,11 @@ def _parse_memory_arguments(argv: list[str]) -> MemoryArguments:
             remaining.extend(argv[index:])
             break
         index += 1
-    modes = sum(bool(item) for item in (raw, auto, task, list_tasks, snapshot))
+    modes = sum(bool(item) for item in (raw, auto, task, list_tasks, snapshot, preflight, install_plugin))
     if modes > 1:
         raise ValidationError(
-            "choose only one of --raw, --auto, --task, --list, or --snapshot"
+            "choose only one of --raw, --auto, --task, --list, --snapshot, --preflight, "
+            "or --install-plugin"
         )
     if include_local and snapshot is None:
         raise ValidationError("--include-local is valid only with --snapshot")
@@ -151,7 +168,8 @@ def _parse_memory_arguments(argv: list[str]) -> MemoryArguments:
         list_tasks=list_tasks,
         snapshot=snapshot,
         include_local=include_local,
-        accept_limitations=accept_limitations,
+        preflight=preflight,
+        install_plugin=install_plugin,
         session_mode=session_mode,
     )
 
@@ -240,7 +258,7 @@ def _interactive_choice(adapter: AgyAdapter) -> tuple[str, str]:
         raise ValidationError(
             "Could not open an interactive terminal to select a memory task.\n"
             "Run agy in a terminal, or select a task explicitly:\n"
-            "  agy --task all-lazy --accept-limitations"
+            "  agy --task all-lazy"
         ) from exc
     if choice == "auto":
         return "auto", ""
@@ -255,13 +273,8 @@ def _interactive_choice(adapter: AgyAdapter) -> tuple[str, str]:
     raise ValidationError(f"unknown selection: {choice}")
 
 
-def _run_prompt(
-    adapter: AgyAdapter, prompt_path: Path, arguments: list[str]
-) -> None:
-    try:
-        status = adapter.run_with_prompt(prompt_path, arguments)
-    finally:
-        adapter.release_prompt(prompt_path)
+def _run_session(adapter: AgyAdapter, task_id: str, arguments: list[str], **options) -> None:
+    status = adapter.run_session(task_id, arguments, **options)
     if status != 0:
         raise MemoryFrameworkError(f"Antigravity exited with status {status}")
 
@@ -277,28 +290,25 @@ def _run_selected_task(
             f"cannot verify task-memory injection for {unsupported}; "
             "use --raw only for an explicit memory bypass"
         )
-    adapter.confirm_launch(task_id, continuation=_is_continuation(arguments))
+    adapter.announce_launch(task_id, continuation=_is_continuation(arguments))
+    adapter.ensure_plugin()
     adapter.ensure_task_annotations(task_id)
-    prompt_path = adapter.build_task_prompt(task_id)
+    adapter.verify_task_renders(task_id)
     if not adapter.session_mode.is_readonly and task_id in adapter.available_routing_tasks():
         adapter.remember_selection(task_id, directory_hint=str(adapter.effective_cwd))
-    _run_prompt(adapter, prompt_path, arguments)
+    _run_session(adapter, task_id, arguments)
 
 
 def _run_auto(adapter: AgyAdapter, arguments: list[str]) -> None:
     continuation = _is_continuation(arguments)
-    adapter.confirm_launch("auto", continuation=continuation)
     if any(name == "--input-format" and value == "stream-json" for name, value in native_options(arguments)):
         raise ValidationError("Auto handoff does not support stream-json input; select --task instead")
+    adapter.announce_launch("auto", continuation=continuation)
+    adapter.ensure_plugin()
     handoff_dir = adapter.workspace.state_dir / "handoffs"
     adapter.workspace.ensure_private_runtime_directory(handoff_dir)
     handoff = handoff_dir / f"{uuid.uuid4().hex}.json"
     nonce = uuid.uuid4().hex
-    prompt_path = adapter.build_auto_prompt(
-        handoff,
-        nonce=nonce,
-        continuation=continuation,
-    )
     resume_contract = None
     if continuation:
         resume_contract = json.dumps(
@@ -311,14 +321,12 @@ def _run_auto(adapter: AgyAdapter, arguments: list[str]) -> None:
             },
             separators=(",", ":"),
         )
-    try:
-        status = adapter.run_with_prompt(
-            prompt_path,
-            arguments,
-            handoff_contract=resume_contract,
-        )
-    finally:
-        adapter.release_prompt(prompt_path)
+    status = adapter.run_session(
+        "auto",
+        arguments,
+        auto_instructions=adapter.auto_instructions(handoff, nonce=nonce, continuation=continuation),
+        handoff_contract=resume_contract,
+    )
     if status != 0:
         raise MemoryFrameworkError(f"routing Antigravity exited with status {status}")
     if not os.path.lexists(handoff):
@@ -341,7 +349,7 @@ def _run_auto(adapter: AgyAdapter, arguments: list[str]) -> None:
         raise ValidationError(
             f"Auto handoff must select a standard task, not a built-in or unknown task: {task_id}"
         )
-    adapter.confirm_launch(task_id, continuation=False)
+    adapter.announce_launch(task_id, continuation=False)
     adapter.remember_selection(
         task_id,
         directory_hint=str(data.get("directory_hint") or adapter.effective_cwd),
@@ -349,12 +357,21 @@ def _run_auto(adapter: AgyAdapter, arguments: list[str]) -> None:
         remember_similar=bool(data.get("remember", False)),
     )
     adapter.ensure_task_annotations(task_id)
-    final_prompt = adapter.build_task_prompt(
-        task_id,
+    adapter.verify_task_renders(task_id)
+    final_arguments = _new_task_arguments(arguments, str(data["request"]))
+    _run_session(
+        adapter, task_id, final_arguments,
         session_note=str(data.get("memory_preference") or ""),
     )
-    final_arguments = _new_task_arguments(arguments, str(data["request"]))
-    _run_prompt(adapter, final_prompt, final_arguments)
+
+
+def _preflight(adapter: AgyAdapter, task_id: str) -> None:
+    """Make one task loadable, e.g. before a subagent is given its Memory."""
+    if task_id not in adapter.available_tasks():
+        raise ValidationError(f"unknown Memory task: {task_id}")
+    adapter.ensure_task_annotations(task_id)
+    adapter.verify_task_renders(task_id)
+    print(f"Memory task {task_id} is ready.")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -368,13 +385,24 @@ def main(argv: list[str] | None = None) -> int:
             snapshot=memory.snapshot,
         )
         if memory.raw or (
-            not any((memory.auto, memory.task, memory.list_tasks, memory.snapshot))
+            not any((
+                memory.auto, memory.task, memory.list_tasks, memory.snapshot,
+                memory.preflight, memory.install_plugin,
+            ))
             and (memory.session_mode is None or memory.session_mode.is_readonly)
             and _is_utility(memory.remaining)
         ):
             _exec_passthrough(memory.remaining)
             return 0
 
+        if memory.install_plugin:
+            # The plugin belongs to the agy installation, not to a memory bank.
+            if memory.remaining:
+                raise ValidationError(
+                    f"unexpected arguments for --install-plugin: {' '.join(memory.remaining)}"
+                )
+            print(HookPlugin().ensure(force=True))
+            return 0
         if memory.remaining and not memory.remaining[0].startswith("-") and memory.remaining[0] not in UTILITY_COMMANDS:
             memory.remaining[:1] = ["--prompt-interactive", memory.remaining[0]]
         reject_misplaced_memory_flags(
@@ -398,7 +426,6 @@ def main(argv: list[str] | None = None) -> int:
             worktree_meta=worktree_meta,
             main_workspace_root=main_ws_root,
         )
-        adapter.accept_limitations = memory.accept_limitations
         adapter.validate_launch_arguments(memory.remaining)
         if memory.list_tasks:
             if memory.remaining:
@@ -419,7 +446,16 @@ def main(argv: list[str] | None = None) -> int:
                 )
             )
             return 0
+        if memory.preflight:
+            if memory.remaining:
+                raise ValidationError(
+                    f"unexpected arguments for --preflight: {' '.join(memory.remaining)}"
+                )
+            adapter.cleanup_registrations()
+            _preflight(adapter, memory.preflight)
+            return 0
         adapter.cleanup_registrations()
+        adapter.prune_conversation_state()
         if memory.task:
             _run_selected_task(adapter, memory.task, memory.remaining)
             return 0

@@ -70,9 +70,9 @@ An adapter owns:
 
 Codex and Claude Code are full local adapters. Each uses the client's documented
 per-invocation instruction surface; unsupported launch behavior is explicit rather than guessed.
-Antigravity has an explicitly acknowledged custom-main-agent adapter. It shares the file-prompt
-lifecycle implementation, with client-specific preferences and registrations, but requires
-startup consent for the native instruction, tool and resume differences described below.
+Antigravity has a hook adapter: the native agent runs unchanged and an installed plugin's
+lifecycle hooks inject the rendered view into each conversation, including subagents. It
+shares preferences, annotation preflight and registrations with the Claude adapter.
 
 ### 3.3 Instruction environments
 
@@ -757,78 +757,173 @@ session. Auto continuation cannot create a second task handoff.
 ### Antigravity client boundary
 
 `memory-agy` supports task selection, Auto new-request handoff, utility passthrough, explicit
-raw mode and snapshots. Before a normal/Auto process or its annotation preflight starts, it
-names the selected memories and explains the supported features and practical limitations
-in a short summary, then asks for confirmation using interactive stdin,
-falling back to separate controlling-terminal read/write streams when stdin is redirected.
-The default is normal cancellation; redirected stdin cannot supply consent. Headless callers
-use `--accept-limitations` for this invocation. An Auto handoff confirms its target separately.
-`?` displays technical details and returns to the confirmation; viewing details never grants
-consent. Annotation progress appears only when work is needed, after consent.
+raw mode, snapshots, `--preflight TASK` and `--install-plugin`. A normal or Auto launch runs
+the native `agy` executable with the user's arguments and no generated agent. The adapter
+therefore changes no tool, MCP, plugin, rule-loading or subagent behavior of the client; an
+earlier adapter replaced the main agent with `agy --agent`, which removed subagent
+orchestration and inherited tools and is the reason for this design.
 
-The adapter materializes the complete rendered view and applicable standalone global/ancestor
-instruction files into a unique custom main agent. It preserves basic coding/web tools and
-native tool approval, not the default agent's arbitrary MCP or orchestration capabilities.
-The native rules subsystem retains its own size and discovery limits. Those file-loader
-limits are not established limits on the custom agent's injected system prompt, and the
-startup summary does not present them as Memory truncation risks. No Memory record is
-relabelled or truncated to meet those limits. Practical limitations are disclosed before launch.
+#### Activation
 
-A native 1.3.5 probe loaded a 205,095-byte custom-agent system prompt with 30,000 padding
-words. A tool-free response recovered random markers at the beginning, middle and end;
-reported input usage was 33,508 tokens. This demonstrates loading beyond both native-rule
-budgets, without establishing an unlimited prompt capacity or compaction retention.
+The hooks live in the `memory-framework` plugin (`clients/agy/plugin/`: `plugin.json`,
+`hooks.json`, `hook.sh`), installed into the native plugin root with `agy plugin install`.
+agy has no per-session plugin switch, so the plugin is always loaded and must be inert by
+itself. `hook.sh` reads its input, prints the neutral answer (`{}`, or
+`{"decision":"allow"}` for `PreToolUse`, which the engine requires) and exits unless
+`MEMORY_AGY_HOOKS=1` and `MEMORY_FRAMEWORK_ROOT` are set; only then does it `exec`
+`clients/agy/hooks.py` from that framework root. agy passes its process environment to hook
+commands, and subagents run in the same process, so one launch environment
+(`MEMORY_TASK`, `MEMORY_WORKSPACE`, `MEMORY_MODE`, `MEMORY_SESSION_ID`) reaches every
+conversation of the session. The installed plugin holds no framework path and no memory.
 
-#### System instructions across history compaction
+Before a launch the adapter compares the installed plugin files with its own copy and
+installs or refreshes them, refuses to start when the plugin is disabled in agy's
+`config.json`, runs annotation preflight for the selected task, and renders the task once
+without output to fail before any model call. After agy exits with status 0 it reports when
+no conversation state was written for the launch, which means no hook ran.
 
-The adapter's contract is to keep the complete rendered eager view, lazy record index and
-loader instructions in the custom-agent system prompt. Loaded lazy record bodies remain
-conversation/tool history and may be summarized; they can be loaded again from authoritative
-records. The contract concerns supplying instructions, not guaranteeing model compliance.
+#### Injection
 
-Official SDK documentation describes compaction as replacing older conversation turns with
-a cumulative summary while retaining recent turns. The public CLI repository does not contain
-the engine implementation, so the current installed Linux x86-64 1.3.5 binary was also analyzed
-using its Go function table, ELF relocations and disassembly. SHA-256:
-`b5385638174a5e720e904f3a2678752534fb8414d10c2c302fa16daf56cbcfc9`.
+agy offers six hook events: `SessionStart`, `PreInvocation`, `PostInvocation`, `Stop`,
+`PreToolUse`, `PostToolUse`. There is no compaction or subagent event. `PreInvocation`
+runs before every model call, in subagents as well, and may return `injectSteps`; a
+`systemMessage` step is stored in the conversation and read by the model. The hook keeps
+one JSON state file per conversation under `.memory/state/clients/agy/conversations/`
+(an external owner-only runtime directory in `readonly` mode), locked per conversation, and
+decides from it and from the conversation transcript:
 
-- `PlannerGenerator.generateWithAPIRetry` calls `requestBuilder.buildRequest` at `0x7b55168`.
-- `requestBuilder.buildRequest` calls the mixin interface's `GetSystemPrompt` slot (`0x28`)
-  at `0x7b57cfa`, processes its sections, and independently calls `TrajectoryToChatMessages`
-  (slot `0x60`) at `0x7b57f69`. The system sections are not the conversation trajectory.
-- The custom-agent mixin's ELF interface table starts at `0xab8d9e8`. Its system-prompt slot
-  resolves to `CustomAgentMixin.GetSystemPrompt` (`0x7d77120`); its trajectory slot resolves
-  to `CustomAgentMixin.TrajectoryToChatMessages` (`0x7d778c0`). The latter delegates to the
-  trajectory converter; the former builds configured prompt sections independently.
-- `CheckpointHandler.buildCheckpointRequest` (`0x7b91b00`) uses the trajectory converter at
-  `0x7b91d60` for checkpoint history. `CheckpointHandler.Handle` writes checkpoint summaries
-  and auxiliary history data; it does not replace the custom agent's system configuration.
+| Situation | Evidence | Injection |
+|---|---|---|
+| New conversation | no injection recorded, no model response in the transcript | `initial` |
+| Resumed conversation that never had Memory | no injection recorded, earlier model responses | `resumed` |
+| History compacted | a `CHECKPOINT` transcript step newer than the last injection | `compaction` |
+| Resumed by a new launch | launch ID differs and the task or its rendered hash differs | `refresh` |
+| Subagent | conversation ID differs from the root conversation ID | `subagent`, then as above |
 
-These separate request-construction paths establish system-instruction retention through
-history compaction on this version. This is binary analysis, not a claim that a long-context
-end-to-end compaction run was performed. Native engine changes require this boundary to be
-rechecked. Official references:
-[compaction guide](https://github.com/google-antigravity/antigravity-sdk-python/blob/main/skills/google-antigravity-sdk/examples/getting_started/compaction.md),
-[custom-agent system prompt](https://antigravity.google/blog/introducing-custom-agents).
+Each injection calls `render_task_view` again, so it carries the bank's current records and
+annotations. The transcript is read incrementally from a saved byte offset.
 
-The registered agent file is mode 0600 in an owner-only directory under the native global
-agent discovery root. PID/start-time leases and a content hash allow cleanup without removing
-another live launch or a modified file. The adapter removes its artifact after the process
-exits; native conversation storage can retain its copied system prompt.
+Compaction has a one-call lag that the hook cannot remove. Within one model invocation the
+engine runs the `PreInvocation` hooks and adds their steps, then decides whether to compact
+and writes the checkpoint, then calls the model. A checkpoint is therefore first visible to
+the next invocation's hook: the model call that performs a compaction sees the engine's
+summary without a fresh Memory copy, and the following call receives one. If an invocation
+both receives an injection and compacts, that copy is summarized with the rest of the history
+and the next call injects again. A session that compacts on nearly every call (a context
+limit close to the size of single tool results) therefore keeps only summaries of Memory
+most of the time; this was reproduced with `AGY_CLI_AUTO_COMPACT_OVERRIDE=30K` and 45 KB
+file reads, and is not a regime the adapter can fix.
 
-In native 1.3.5 tests, restoring the same conversation retains its original agent prompt despite
-a changed definition passed at startup. Resume therefore requires the explicit limitation
-confirmation and advises keeping the original task. It does not promise to replace prior
-Memory. Auto continuation cannot hand off. Annotation preflight uses agy itself through a
-separate custom agent with no tools or inherited MCP, launched from an isolated directory.
+The engine fails open on hook problems: when it cannot use a hook's output it logs the error,
+drops the steps and calls the model anyway. agy 1.5.22 does this for a `systemMessage` step
+that carries a `metadata` value (`type mismatch: cannot convert string to message`), so the
+hook emits none. Because a dropped step is otherwise silent, every injection carries a
+random ID in its first line and is recorded as unconfirmed. The next hook call looks for
+that ID among the `SYSTEM_MESSAGE` steps of the transcript; a missing one is injected again,
+and after three undelivered attempts the hook stops the turn with an error. A session too
+short to reach a second call is checked by the launcher after agy exits, which warns when a
+conversation's last injection is not in its transcript.
+
+A `PostToolUse` hook on `run_command` reads the tool result of loader invocations and records
+the short IDs of returned records (`Short ID`/`Source`/`Content SHA-256` headers) in the
+conversation state. A `compaction`, `resumed` or `refresh` injection lists those records with
+their conditions from the current catalog and tells the agent that their bodies may be gone.
+A recorded ID that is no longer lazy for the task is reported as such.
+
+If rendering fails inside `PreInvocation`, the hook returns an error step with
+`terminationBehavior: "terminate"`: the turn stops and nothing is recorded, so the next call
+tries again. A session never continues silently without its Memory.
+
+#### Subagent Memory is selected by the parent
+
+A subagent starts with a clean context. The injected view ends with a rule: the first line
+of every `invoke_subagent` prompt is `Memory-Task: <task>`, where `<task>` is a task ID,
+`inherit` or `none`; the available tasks are listed. A `PreToolUse` hook on
+`invoke_subagent` enforces it for both argument forms (flat `Prompt`, and a `Subagents`
+list). A missing or unknown selection is denied with a reason that repeats the rule and the
+task list; the engine shows the reason to the agent, which calls again. A selected standard
+task is rendered once without output; when its annotations are incomplete the call is
+denied with the `memory-agy --preflight <task>` command, because a classifier must not run
+inside a hook.
+
+The parent's `PostToolUse` result names the created conversation IDs. The hook writes one
+assignment file per child (`assignments/<conversation>.json`: task, parent, root). The
+child's first `PreInvocation` resolves its task in this order: assignment file; the
+directive in the parent's message at the start of its own transcript (`inherit` resolves
+through the sender's state); the launch task. The task is then fixed for that conversation,
+and later compactions re-inject the same task. A subagent with `none` gets no injection but
+must still select Memory for subagents it starts. Auto routing instructions and the handoff
+contract are injected only into the root conversation.
+
+#### Resume and Auto
+
+Resume and continue pass the native arguments through. The conversation ID in the hook
+input identifies the resumed conversation, so a conversation that already holds the
+selected, unchanged Memory receives nothing, one without Memory receives it, and a changed
+selection replaces the old one with an explicit statement that earlier copies are void.
+Earlier copies remain in history until compaction. Auto exports its routing contract and
+handoff path through `MEMORY_AGY_AUTO_INSTRUCTIONS`; a handoff starts a second launch with
+the selected task. Auto continuation cannot hand off.
+
+Remote-control and remote-agent sessions are rejected without `--raw`: their agents do not
+run local hooks. `--accept-limitations`, required by the custom-agent adapter, is accepted
+and ignored.
+
+#### What was run against the real client
+
+On agy 1.5.22 with a three-record bank, hooks loaded from a workspace `.agents/hooks.json`
+(the same `hooks.json` and `hook.sh` as the plugin) and the default permission preset:
+
+- A new `-p` conversation received the `all-lazy` view as step 1, listed its lazy conditions
+  verbatim, and loaded one record with the loader command from the view; the loader and the
+  bank were outside nothing the default sandbox blocks. The load was recorded.
+- Its `invoke_subagent` call carried `Memory-Task: all-eager`; the child conversation
+  received that view as its first step through the assignment file and answered two
+  questions from eager records without using a tool.
+- With `AGY_CLI_AUTO_COMPACT_OVERRIDE=30K`, each checkpoint was followed by a `compaction`
+  injection at the next call, containing the loaded-record list.
+- A conversation created by plain `agy` and resumed with `memory-agy --conversation`
+  received a `resumed` injection and answered from it.
+- An `invoke_subagent` call without a `Memory-Task:` line failed with the hook's reason as
+  the tool error; the model called again with `Memory-Task: none`, and that child received
+  no injection.
+
+On agy 1.5.23 with the plugin installed by `memory-agy --install-plugin` into the global plugin
+root, no workspace hooks, and the launcher run as a user would run it:
+
+- the `-p` conversation answered two questions from eager records without a tool;
+- it started two subagents in one turn, one with `Memory-Task: all-eager` and one with
+  `Memory-Task: none`; an assignment was recorded for each, the first answered from an eager
+  record without a tool, and the second answered its prompt.
+
+- `memory-agy --auto -p` in a bank with one standard task: the routing session wrote a handoff
+  to that task, the launcher ran annotation preflight for it with agy, and the second session
+  answered from that task's memory and named the task.
+- `memory-agy --task all-eager` in the interactive TUI (driven through a pseudo-terminal, one
+  prompt typed): the answer came from two eager records without a tool.
+
+Not run against the real client: the `Subagents` list form. The agy binary contains a tool
+definition with a `Subagents` array, but in a different tool implementation from the one the
+CLI's model reported (single `Prompt`, `Role`, `TypeName`, `Model`, `Workspace`); asked to use
+the list form on 1.5.23, the model made two calls instead. The hook's handling of the list
+form is covered by tests only.
+
+#### Annotation classifier
+
+Annotation preflight uses agy itself through a
+separate custom agent with no tools or inherited MCP, launched from an isolated directory
+with the hook environment removed.
 Its system prompt contains only classifier instructions, the supplied corpus and the required
-JSON schema, with no workspace instruction discovery. The native `--json-schema` response
+JSON schema, with no workspace instruction discovery. The registered agent file is mode 0600
+in an owner-only directory under the native global agent discovery root; PID/start-time
+leases and a content hash allow cleanup without removing another live launch or a modified
+file. The native `--json-schema` response
 path returned repeated empty objects in a 1.3.5 probe; the classifier instead requests one JSON
 object and relies on the shared parent-side target/label/hash validation and atomic publication.
 No invalid or failed classification starts the task session, and there is no Codex fallback.
 
 Snapshots use `AGENTS.md` and remain subject to the native rules subsystem's limits. Snapshots
-are data export only: they do not execute an agent and need no model-start confirmation.
+are data export only: they do not execute an agent.
 
 ## 10. Read-only task snapshots
 

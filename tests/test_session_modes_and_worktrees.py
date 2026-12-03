@@ -99,6 +99,31 @@ if "--agent" in sys.argv:
     p = Path(os.environ["MEMORY_AGY_AGENT_ROOT"]) / ag / "agent.md"
     if p.exists():
         entry["prompt"] = p.read_text(encoding="utf-8")
+if sys.argv[1:3] == ["plugin", "install"]:
+    # agy's native plugin manager: copy the plugin into the configured plugin root.
+    import shutil
+    source = Path(sys.argv[3])
+    target = Path(os.environ["MEMORY_AGY_PLUGIN_ROOT"]) / json.loads((source / "plugin.json").read_text())["name"]
+    shutil.rmtree(target, ignore_errors=True)
+    shutil.copytree(source, target)
+    raise SystemExit(0)
+if os.environ.get("MEMORY_AGY_HOOKS") == "1":
+    # agy runs the installed plugin's PreInvocation hook before the first model call.
+    import subprocess, uuid
+    shim = Path(os.environ["MEMORY_AGY_PLUGIN_ROOT"]) / "memory-framework"
+    conversation = str(uuid.uuid4())
+    transcript = Path(os.environ["FAKE_CLIENT_LOG"]).with_name(conversation + ".jsonl")
+    transcript.touch()
+    payload = {"hookEventName": "PreInvocation", "conversationId": conversation,
+               "rootConversationId": conversation, "transcriptPath": str(transcript),
+               "invocationNum": 0, "initialNumSteps": 1}
+    done = subprocess.run(["sh", "./hook.sh", "PreInvocation"], cwd=shim, input=json.dumps(payload),
+                          text=True, capture_output=True, check=True)
+    steps = json.loads(done.stdout).get("injectSteps", [])
+    entry["prompt"] = "".join(
+        step.get("systemMessage", {}).get("systemMessage", "") or step.get("errorMessage", {}).get("userMessage", "")
+        for step in steps
+    )
 with open(os.environ["FAKE_CLIENT_LOG"], "a", encoding="utf-8") as f:
     f.write(json.dumps(entry) + "\\n")
 """,
@@ -237,10 +262,11 @@ def test_cli_flag_ordering_empty_duplicate_and_agy_resume_utilities(workspace, t
         start_new_session=True,
     )
     assert r_agy.returncode == 0, r_agy.stderr
-    assert "Resuming a conversation" in r_agy.stderr
+    assert "A resumed conversation receives" in r_agy.stderr
     call = json.loads(log.read_text(encoding="utf-8").splitlines()[-1])
     assert call["memory_mode"] == "readonly"
-    assert call["argv"][2:] == ["--mode", "plan", "-r", "conv-123", "-p", "cont"]
+    assert call["argv"] == ["--mode", "plan", "-r", "conv-123", "-p", "cont"]
+    assert "Read-only workspace memory session" in call["prompt"]
 
     r_conv = subprocess.run([str(AGY_BIN), "conversations", "list"], cwd=workspace.root, env=env, text=True, capture_output=True)
     assert r_conv.returncode == 0

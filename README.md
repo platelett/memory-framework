@@ -105,13 +105,16 @@ bin/memory-claude --version       # automatic utility passthrough; no --raw need
 bin/memory-claude --list
 bin/memory-claude --snapshot all-lazy /path/to/new-claude-snapshot
 
-bin/memory-agy                   # task selector, then explicit startup confirmation
+bin/memory-agy                   # task selector, then a native agy session with memory
 bin/memory-agy --task all-lazy
-bin/memory-agy --mode readonly --task all-lazy --accept-limitations -p "benchmark-only run"
-bin/memory-agy --mode worktree=wave1-op01 --task all-lazy --accept-limitations -p "practice run"
+bin/memory-agy --mode readonly --task all-lazy -p "benchmark-only run"
+bin/memory-agy --mode worktree=wave1-op01 --task all-lazy -p "practice run"
 bin/memory-agy --auto "request"
-bin/memory-agy --task all-lazy --accept-limitations -p "request"
+bin/memory-agy --task all-lazy -p "request"
 bin/memory-agy --task all-lazy --conversation SESSION_ID
+bin/memory-agy --task all-lazy --agent my-agent   # your own agent keeps its memory hooks
+bin/memory-agy --preflight build  # prepare one task's annotations, start nothing
+bin/memory-agy --install-plugin   # install or refresh the hook plugin only
 bin/memory-agy --raw --agent my-agent
 bin/memory-agy --snapshot all-lazy /path/to/new-agy-snapshot
 ```
@@ -124,48 +127,56 @@ All three launchers (`memory-codex`, `memory-claude`, `memory-agy`) accept `--mo
 - `readonly`: designed for frozen benchmark arenas and pure consumption runs. Injects `instructions/readonly.md` (preserving `Policy > Reference > Playbook` authority and `load.py` retrieval while omitting built-in memory stewardship and maintenance prompts), skips annotation preflight/preference/telemetry writes, and sets `MEMORY_MODE=readonly` so mutating `memory.py` subcommands fail closed without writing a `.memory/FROZEN` sentinel into the bank.
 - `worktree` or `worktree=<id>`: creates or reattaches an isolated Git worktree under `.memory/state/worktrees/<id>` on branch `mem/practice-<id>`, seeds machine-local policies/annotations, defaults sandbox `config.local.json` to `confirm-structural`, and redirects `MEMORY_WORKSPACE` to that sandbox (recording the parent bank in `MEMORY_MAIN_WORKSPACE`). Concurrent or multi-step practice sessions can evolve `.memory/` freely without lock contention or mainline drift; afterward, an agent runs the `distill-memory` skill (`skills/distill-memory/SKILL.md`) over `memory.py worktree inspect` output to verify, deduplicate, and synthesize durable lessons into mainline before `memory.py worktree drop`.
 
-### Antigravity startup confirmation
+### Antigravity: native agent, memory through plugin hooks
 
-`memory-agy` uses a generated custom main agent selected with `agy --agent`.
-Each normal or Auto launch names the selected memories, explains the missing integrations
-in plain language and asks `Start session? [y/N] (? for details)`
-using interactive stdin or the controlling terminal before any model call or annotation classification.
-Only `y` or `yes` proceeds. `?` shows implementation details and returns to the same
-question without accepting. Redirected prompt input is never used as consent.
-Declining, pressing Enter or ending input cancels normally; Ctrl+C exits without a traceback.
-Headless callers must supply `--accept-limitations` before native CLI arguments;
-this accepts only that invocation and still prints the summary to stderr.
-Annotation updates show progress when agy actually prepares them, after consent.
-An Auto handoff displays the selected task and confirms the second phase too.
-Utility commands, `--list`, snapshots and explicit `--raw` need no confirmation.
+`memory-agy` starts the ordinary `agy` agent. Nothing replaces the system prompt, so the
+session keeps everything a plain `agy` has: its tools, MCP servers, plugins, your own
+`--agent`, native `AGENTS.md`/`GEMINI.md` loading and subagents. Memory arrives through the
+`memory-framework` agy plugin (`clients/agy/plugin/`), which the launcher installs with
+`agy plugin install` on first use and refreshes when the framework's copy changes.
 
-The generated agent contains the full selected Memory view, global standalone
-`AGENTS.md`/`GEMINI.md`, and those files on the launch directory's ancestry.
-It has file, shell and web tools, with native tool approval required; it does
-not inherit arbitrary custom-agent tools, MCP tools or subagent orchestration.
-The native rule loader, including native `AGENTS.md`/`GEMINI.md` loading, has its own
-24,000-byte per-file limit and a shared 20,000-token active-rule budget. These limits
-do not establish a limit on the custom agent's injected system prompt. The adapter
-does not truncate its rendered Memory or standalone instructions to fit those native
-rule budgets. No unlimited system-prompt capacity is claimed; model context still
-applies. On current native 1.3.5, custom system instructions are built separately from
-compacted conversation history on model requests. Eager memories and the lazy loader/index
-therefore remain system instructions after history compaction. Lazy record bodies loaded
-as tool output may be summarized; the system-level loader instructions allow reloading them.
-See the version-specific binary analysis in `DESIGN.md`.
+The plugin does nothing in a plain `agy` session. Its three hooks run a small shell shim that
+exits immediately unless the process was started by `memory-agy`, which exports
+`MEMORY_AGY_HOOKS=1`, `MEMORY_FRAMEWORK_ROOT`, `MEMORY_WORKSPACE`, `MEMORY_TASK`,
+`MEMORY_MODE` and `MEMORY_SESSION_ID`. agy passes its environment to hooks, so the selection
+reaches the main agent and every subagent of that process.
 
-On resume/continue, Antigravity 1.3.5 can retain the original agent prompt even
-when a newly generated agent is passed. The confirmation explicitly warns that
-the newly selected task or revised Memory might not replace the session's old
-context. Keep the original task; start a new session to load revised Memory.
-Auto continuation cannot hand off to a different task. Remote-control sessions
-and user-supplied `--agent` require `--raw`; Auto stream-json input is rejected.
+When memory is injected (a `PreInvocation` hook, as a system message before the model call):
 
-Generated agents use unique owner-only files in `~/.gemini/config/agents/`;
-their leases and prompts live in `.memory/state/clients/agy/` and
-`.memory/generated/clients/agy/`. Normal exit removes only that invocation's
-files. PID/start-time ownership and content hashes protect concurrent launches
-and cleanup after interruption. Session transcripts may retain copied prompts.
+- **New conversation**: before the first model call.
+- **Resumed conversation without memory** (`--conversation`, `--continue`, also one that was
+  started by plain `agy`): before the first model call of the resumed session.
+- **After history compaction**: the hook sees the compaction checkpoint in the transcript and
+  injects again. agy creates the checkpoint inside a model call, after that call's hooks, so
+  the memory lands before the *second* model call after a compaction, not the first.
+- **Resumed with a different task or changed memory**: the new snapshot replaces the old
+  one. Resuming with the same task and unchanged memory injects nothing.
+
+Every injection renders the task from the bank at that moment; nothing is cached from the
+launch. A re-injection also lists the lazy records the loader already returned in this
+conversation (recorded by a `PostToolUse` hook on the loader command), with their current
+conditions, so the agent knows which ones it relied on and may need to load again.
+
+Subagents get memory too, and the parent chooses it. The injected memory tells each agent that
+the first line of every `invoke_subagent` prompt must be `Memory-Task: <task>`: a task ID,
+`inherit` (the parent's task) or `none`. A `PreToolUse` hook rejects a call without a valid
+line and tells the agent the available tasks, so it retries by itself. The subagent's first
+model call then receives that task's memory. A subagent created another way (for example by a
+workflow) falls back to the launch task. A standard task whose annotations are not prepared
+is rejected with the command that prepares it: `memory-agy --preflight <task>`.
+
+If memory cannot be rendered at a model call, the hook stops that turn with an error instead
+of letting the model run without memory. agy itself continues when it cannot use a hook's
+output, so each injection is checked at the next model call and sent again if it is not in
+the conversation; the launcher warns after exit if a conversation ended without it. If no hook ran in a session at all, the launcher
+says so after agy exits. `--remote-control` and `--remote-agent` need `--raw`, because those
+agents do not run this machine's hooks; Auto stream-json input is rejected.
+`--accept-limitations` is still accepted and ignored: there is no startup confirmation.
+
+Hook state is per conversation, in `.memory/state/clients/agy/` (outside the bank in
+`readonly` mode); entries untouched for 45 days are removed at the next launch. Annotation
+preflight still runs agy through a temporary tool-free custom agent in
+`~/.gemini/config/agents/`, removed when classification ends; the hooks are off in it.
 `MEMORY_AGY_BIN` selects the underlying executable. A shell dispatcher should
 honor `MEMORY_AGY_ACTIVE=1` to avoid recursive wrapping and preserve ADC variables.
 Snapshots use `AGENTS.md`; native rule size limits still apply when opening them.

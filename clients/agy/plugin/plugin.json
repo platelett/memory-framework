@@ -1,0 +1,10 @@
+{
+  "name": "memory-framework",
+  "displayName": "Memory Framework",
+  "description": "Injects task-bound workspace memory into sessions started with memory-agy. Does nothing in a plain agy session.",
+  "version": "3.2.0",
+  "keywords": [
+    "memory",
+    "hooks"
+  ]
+}
