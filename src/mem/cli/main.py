@@ -1,0 +1,457 @@
+"""Unified `mem` CLI entry point for memory-framework v4."""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import sys
+from pathlib import Path
+from typing import Any
+
+from mem import API_VERSION, __version__
+from mem.core.errors import FrozenPolicyError, MemError
+from mem.core.search import bm25_search
+from mem.drivers.agy import handle_agy_hook
+from mem.drivers.shared import execute_get, prepare_session_payload, render_profile_payload
+from mem.engine.migrate import migrate_v3_to_v4
+from mem.engine.promote import promote_entry
+from mem.engine.sync import publish_bindings
+from mem.engine.validate import check_store
+from mem.store.io import atomic_write_json, atomic_write_text
+from mem.store.loader import (
+    active_frozen_manifest,
+    load_store_graph,
+    load_workspace_manifest,
+)
+from mem.store.publish import (
+    load_published_manifest,
+    manifest_entries,
+    materialize_frozen_bundle,
+)
+
+
+def _default_workspace(arg_ws: str | None) -> Path:
+    raw = arg_ws or os.environ.get("MEM_WORKSPACE") or "."
+    return Path(raw).expanduser().resolve()
+
+
+def _print_json(data: Any) -> None:
+    print(json.dumps(data, indent=2, ensure_ascii=False))
+
+
+def _cmd_prepare(args: argparse.Namespace) -> int:
+    frozen = active_frozen_manifest(args.frozen_manifest)
+    ws = None if (frozen is not None and not args.workspace) else _default_workspace(args.workspace)
+    res = prepare_session_payload(
+        repo_root=ws,
+        profile=args.profile,
+        mode=args.mode,
+        client=args.client,
+        session_id=args.session_id,
+        frozen=frozen,
+    )
+    if args.json:
+        _print_json(res)
+    else:
+        print(res["instructions"])
+    return 0
+
+
+def _cmd_render(args: argparse.Namespace) -> int:
+    frozen = active_frozen_manifest(args.frozen_manifest)
+    ws = None if (frozen is not None and not args.workspace) else _default_workspace(args.workspace)
+    res = render_profile_payload(
+        repo_root=ws,
+        profile=args.profile,
+        snapshot_sha=args.snapshot,
+        shared_only=bool(args.shared_only or frozen is not None),
+        frozen=frozen,
+        require_fresh=not args.allow_stale,
+    )
+    if args.output:
+        atomic_write_text(Path(args.output).expanduser().resolve(), res["markdown"])
+    if args.json:
+        _print_json(res)
+    elif not args.output:
+        print(res["markdown"], end="")
+    return 0
+
+
+def _cmd_get(args: argparse.Namespace) -> int:
+    frozen = active_frozen_manifest(args.frozen_manifest)
+    ws = None if (frozen is not None and not args.workspace) else _default_workspace(args.workspace)
+    queries = list(args.queries)
+    if args.stdin:
+        stdin_text = sys.stdin.read().strip()
+        if stdin_text:
+            queries.append(stdin_text)
+    if not queries:
+        raise MemError("`mem get` requires at least one key, URI, legacy ID, or exact `when` condition")
+    res = execute_get(
+        queries=queries,
+        repo_root=ws,
+        profile=args.profile,
+        snapshot_sha=args.snapshot,
+        conversation_id=args.conversation_id,
+        generation_id=args.generation_id,
+        frozen=frozen,
+    )
+    if args.json:
+        _print_json(res)
+    else:
+        print(res["text"], end="")
+    return 0
+
+
+def _cmd_find(args: argparse.Namespace) -> int:
+    frozen = active_frozen_manifest(args.frozen_manifest)
+    ws = None if (frozen is not None and not args.workspace) else _default_workspace(args.workspace)
+    manifest = load_published_manifest(
+        repo_root=ws,
+        snapshot_sha=args.snapshot,
+        shared_only=(frozen is not None),
+        frozen=frozen,
+    )
+    entries = manifest_entries(manifest)
+    hits = bm25_search(entries, " ".join(args.query), limit=args.limit)
+    out = {
+        "api_version": API_VERSION,
+        "query": " ".join(args.query),
+        "hits": [
+            {
+                "score": round(score, 4),
+                "short_key": e.short_key,
+                "uri": e.uri,
+                "authority": e.authority,
+                "title": e.title,
+                "when": e.when,
+            }
+            for score, e in hits
+        ],
+    }
+    if args.json:
+        _print_json(out)
+    else:
+        for h in out["hits"]:
+            print(f"[{h['short_key']}] ({h['score']:.2f}) {h['authority']} | {h['title']}")
+            print(f"  when: {h['when']}")
+    return 0
+
+
+def _cmd_check(args: argparse.Namespace) -> int:
+    frozen = active_frozen_manifest(args.frozen_manifest)
+    ws = _default_workspace(args.workspace)
+    rep = check_store(
+        ws,
+        include_local=not args.shared_only,
+        validate_cites=not args.no_cites,
+        require_fresh=args.require_fresh,
+        frozen=frozen,
+    )
+    if args.json:
+        _print_json(rep)
+    else:
+        status = "OK" if rep["ok"] else "STALE"
+        print(
+            f"[MEM CHECK] {status} store={rep['store']} entries={rep['entries_total']} "
+            f"(shared={rep['entries_shared']}, local={rep['entries_local']}) stale={rep['stale_total']}"
+        )
+        for pid, pinfo in sorted(rep["profiles"].items()):
+            print(
+                f"  profile={pid}: pin={pinfo['pin']} preload={pinfo['preload']} "
+                f"on_demand={pinfo['on_demand']} omit={pinfo['omit']} stale={pinfo['stale']}"
+            )
+    return 0 if rep["ok"] else 2
+
+
+def _cmd_publish(args: argparse.Namespace) -> int:
+    frozen = active_frozen_manifest(args.frozen_manifest)
+    ws = _default_workspace(args.workspace)
+    res = publish_bindings(
+        ws,
+        profile=args.profile,
+        bind_args=args.bind or [],
+        submission_path=args.submission,
+        validate_cites=not args.no_cites,
+        frozen=frozen,
+    )
+    if args.json:
+        _print_json(res)
+    else:
+        print(
+            f"[MEM PUBLISH] store={res['store']} full={res['full_snapshot_sha'][:12]} "
+            f"shared={res['shared_snapshot_sha'][:12]} fresh={res['profiles_fresh']}"
+        )
+    return 0
+
+
+def _cmd_export(args: argparse.Namespace) -> int:
+    frozen = active_frozen_manifest(args.frozen_manifest)
+    ws = _default_workspace(args.workspace)
+    graph = load_store_graph(
+        ws,
+        include_local=bool(args.include_local and frozen is None),
+        validate_cites=False,
+        frozen=frozen,
+    )
+    entries = [e.to_export_dict() for e in sorted(graph.effective_entries.values(), key=lambda x: x.uri)]
+    payload = {
+        "api_version": API_VERSION,
+        "store": graph.primary.config.store,
+        "stores": graph.topo_order,
+        "count": len(entries),
+        "entries": entries,
+    }
+    _print_json(payload)
+    return 0
+
+
+def _cmd_migrate(args: argparse.Namespace) -> int:
+    frozen = active_frozen_manifest(args.frozen_manifest)
+    if frozen is not None:
+        raise FrozenPolicyError("`mem migrate` is forbidden under --frozen-manifest")
+    scope_map = None
+    if args.scope_map:
+        scope_map = json.loads(Path(args.scope_map).read_text(encoding="utf-8"))
+    res = migrate_v3_to_v4(
+        args.from_v3,
+        args.to,
+        store_id=args.store,
+        scope_map=scope_map,
+        backup_local_dir=args.backup_local,
+        in_place_allowed=args.in_place,
+    )
+    _print_json(res)
+    return 0
+
+
+def _cmd_promote(args: argparse.Namespace) -> int:
+    frozen = active_frozen_manifest(args.frozen_manifest)
+    res = promote_entry(
+        src_root=args.src,
+        dst_root=args.dst,
+        entry_key=args.entry,
+        dst_scope=args.dst_scope,
+        dst_slug=args.dst_slug,
+        dst_profile=args.dst_profile,
+        dst_binding=args.dst_binding,
+        evidence_path=args.evidence,
+        remove_source=args.remove_source,
+        frozen=frozen,
+    )
+    _print_json(res)
+    return 0
+
+
+def _cmd_freeze(args: argparse.Namespace) -> int:
+    frozen = active_frozen_manifest(args.frozen_manifest)
+    if frozen is not None:
+        raise FrozenPolicyError("`mem freeze` is forbidden under an existing --frozen-manifest")
+    ws = _default_workspace(args.workspace)
+    out_dir = Path(args.output_dir).expanduser().resolve()
+    out_dir.mkdir(parents=True, exist_ok=True)
+    snap_sha, snap_dir = materialize_frozen_bundle(
+        ws,
+        bundle_dir=out_dir / "snapshots",
+        profile=args.profile,
+        validate_cites=not args.no_cites,
+    )
+    graph = load_store_graph(ws, include_local=False, validate_cites=not args.no_cites)
+    allowed_stores = {
+        sid: {"root": str(st.root), "store": sid}
+        for sid, st in sorted(graph.stores.items())
+    }
+    allowed_profiles = sorted({args.profile, "none", "all-lazy"})
+    engine_files = sorted(Path(__file__).resolve().parents[1].rglob("*.py"))
+    eh = hashlib.sha256()
+    for ef in engine_files:
+        eh.update(ef.name.encode("utf-8"))
+        eh.update(ef.read_bytes())
+    manifest = {
+        "schema": 4,
+        "profile": args.profile,
+        "snapshot_sha": snap_sha,
+        "snapshot_dir": str(snap_dir),
+        "allowed_stores": allowed_stores,
+        "allowed_profiles": allowed_profiles,
+        "writable": False,
+        "allow_imports_override": False,
+        "allow_remote_fetch": False,
+        "allow_local_overlay": False,
+        "engine_digest": eh.hexdigest(),
+    }
+    manifest["manifest_sha256"] = hashlib.sha256(
+        json.dumps(manifest, sort_keys=True).encode("utf-8")
+    ).hexdigest()
+    manifest_path = out_dir / "frozen_manifest.json"
+    atomic_write_json(manifest_path, manifest, mode=0o444)
+    res = {
+        "ok": True,
+        "frozen_manifest": str(manifest_path),
+        "snapshot_sha": snap_sha,
+        "snapshot_dir": str(snap_dir),
+        "engine_digest": manifest["engine_digest"],
+    }
+    _print_json(res)
+    return 0
+
+
+def _cmd_workspace_status(args: argparse.Namespace) -> int:
+    root = _default_workspace(args.workspace)
+    wdata = load_workspace_manifest(root)
+    members_report: list[dict[str, Any]] = []
+    for rel in wdata["members"]:
+        mroot = (root / rel).resolve()
+        rep = check_store(mroot, include_local=True, validate_cites=False)
+        members_report.append(rep)
+    out = {
+        "api_version": API_VERSION,
+        "workspace": wdata.get("workspace") or root.name,
+        "leader": wdata.get("leader") or "workspace-leader",
+        "members": members_report,
+    }
+    if args.json:
+        _print_json(out)
+    else:
+        print(f"[WORKSPACE] {out['workspace']} (leader={out['leader']})")
+        for m in members_report:
+            print(
+                f"  - {m['store']} ({m['repo_root']}): entries={m['entries_total']} "
+                f"stale={m['stale_total']} dag={m['stores_in_dag']}"
+            )
+    return 0
+
+
+def _cmd_hook(args: argparse.Namespace) -> int:
+    raw = sys.stdin.read().strip()
+    payload = json.loads(raw) if raw else {}
+    if args.client == "agy":
+        resp = handle_agy_hook(args.event, payload)
+        print(json.dumps(resp, ensure_ascii=False))
+        return 0
+    raise MemError(f"Unsupported hook client: {args.client}")
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog="mem", description="memory-framework v4 CLI")
+    p.add_argument("--version", action="version", version=f"mem {__version__} (api v{API_VERSION})")
+    p.add_argument("--frozen-manifest", default=None, help="Path to grader-owned frozen_manifest.json")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    p_prep = sub.add_parser("prepare", help="Prepare a client session (versioned --json API)")
+    p_prep.add_argument("--workspace", default=None)
+    p_prep.add_argument("--profile", required=True)
+    p_prep.add_argument("--mode", default="mainline", choices=["mainline", "readonly"])
+    p_prep.add_argument("--client", default="codex", choices=["codex", "claude", "agy"])
+    p_prep.add_argument("--session-id", default=None)
+    p_prep.add_argument("--json", action="store_true")
+    p_prep.set_defaults(func=_cmd_prepare)
+
+    p_ren = sub.add_parser("render", help="Render a profile view from published snapshot")
+    p_ren.add_argument("--workspace", default=None)
+    p_ren.add_argument("--profile", required=True)
+    p_ren.add_argument("--snapshot", default=None)
+    p_ren.add_argument("--shared-only", action="store_true")
+    p_ren.add_argument("--allow-stale", action="store_true")
+    p_ren.add_argument("--output", default=None)
+    p_ren.add_argument("--json", action="store_true")
+    p_ren.set_defaults(func=_cmd_render)
+
+    p_get = sub.add_parser("get", help="Load full entries by 12-hex key, URI, legacy ID, or exact `when`")
+    p_get.add_argument("queries", nargs="*")
+    p_get.add_argument("--workspace", default=None)
+    p_get.add_argument("--profile", default=None)
+    p_get.add_argument("--snapshot", default=None)
+    p_get.add_argument("--conversation-id", default=None)
+    p_get.add_argument("--generation-id", default=None)
+    p_get.add_argument("--stdin", action="store_true")
+    p_get.add_argument("--json", action="store_true")
+    p_get.set_defaults(func=_cmd_get)
+
+    p_find = sub.add_parser("find", help="BM25 search across entries in active snapshot")
+    p_find.add_argument("query", nargs="+")
+    p_find.add_argument("--workspace", default=None)
+    p_find.add_argument("--snapshot", default=None)
+    p_find.add_argument("--limit", type=int, default=8)
+    p_find.add_argument("--json", action="store_true")
+    p_find.set_defaults(func=_cmd_find)
+
+    p_chk = sub.add_parser("check", help="Validate store schema, DAG, cites, short keys, and freshness")
+    p_chk.add_argument("--workspace", default=None)
+    p_chk.add_argument("--shared-only", action="store_true")
+    p_chk.add_argument("--no-cites", action="store_true")
+    p_chk.add_argument("--require-fresh", action="store_true")
+    p_chk.add_argument("--json", action="store_true")
+    p_chk.set_defaults(func=_cmd_check)
+
+    p_pub = sub.add_parser("publish", help="Submit author bindings (Option A strict digest) and publish snapshot")
+    p_pub.add_argument("--workspace", default=None)
+    p_pub.add_argument("--profile", default=None)
+    p_pub.add_argument("--bind", action="append", default=[], help="<uri_or_key>=<pin|preload|on-demand|omit>")
+    p_pub.add_argument("--submission", default=None, help="JSON file with {profile, bindings}")
+    p_pub.add_argument("--no-cites", action="store_true")
+    p_pub.add_argument("--json", action="store_true")
+    p_pub.set_defaults(func=_cmd_publish)
+
+    p_exp = sub.add_parser("export", help="Structured JSON export for archdb and tooling")
+    p_exp.add_argument("--workspace", default=None)
+    p_exp.add_argument("--include-local", action="store_true")
+    p_exp.set_defaults(func=_cmd_export)
+
+    p_mig = sub.add_parser("migrate", help="Deterministic v3 -> v4 store migration")
+    p_mig.add_argument("--from-v3", required=True)
+    p_mig.add_argument("--to", required=True)
+    p_mig.add_argument("--store", default="xpu-arch")
+    p_mig.add_argument("--backup-local", default=None)
+    p_mig.add_argument("--scope-map", default=None)
+    p_mig.add_argument("--in-place", action="store_true")
+    p_mig.set_defaults(func=_cmd_migrate)
+
+    p_pro = sub.add_parser("promote", help="Atomic cross-repo entry promotion with evidence gate")
+    p_pro.add_argument("--from", dest="src", required=True)
+    p_pro.add_argument("--to", dest="dst", required=True)
+    p_pro.add_argument("--entry", required=True)
+    p_pro.add_argument("--dst-scope", required=True)
+    p_pro.add_argument("--dst-slug", default=None)
+    p_pro.add_argument("--dst-profile", default=None)
+    p_pro.add_argument("--dst-binding", default="on-demand")
+    p_pro.add_argument("--evidence", default=None)
+    p_pro.add_argument("--remove-source", action="store_true")
+    p_pro.set_defaults(func=_cmd_promote)
+
+    p_frz = sub.add_parser("freeze", help="Materialize grader-owned frozen_manifest.json + snapshot bundle")
+    p_frz.add_argument("--workspace", default=None)
+    p_frz.add_argument("--profile", required=True)
+    p_frz.add_argument("--output-dir", required=True)
+    p_frz.add_argument("--no-cites", action="store_true")
+    p_frz.set_defaults(func=_cmd_freeze)
+
+    p_ws = sub.add_parser("workspace", help="Explicit workspace.toml commands")
+    ws_sub = p_ws.add_subparsers(dest="ws_cmd", required=True)
+    p_ws_st = ws_sub.add_parser("status", help="Inspect explicit workspace members")
+    p_ws_st.add_argument("--workspace", default=None)
+    p_ws_st.add_argument("--json", action="store_true")
+    p_ws_st.set_defaults(func=_cmd_workspace_status)
+
+    p_hk = sub.add_parser("hook", help="Client hook runner (gated by MEM_AGY_HOOKS=1)")
+    p_hk.add_argument("client", choices=["agy"])
+    p_hk.add_argument("event", choices=["PreInvocation", "PreToolUse", "PostToolUse"])
+    p_hk.set_defaults(func=_cmd_hook)
+
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    try:
+        return int(args.func(args))
+    except MemError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return exc.exit_code
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

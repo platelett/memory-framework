@@ -1,0 +1,2 @@
+[console_scripts]
+mem = mem.cli.main:main
