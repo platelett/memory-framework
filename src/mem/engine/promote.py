@@ -202,19 +202,22 @@ def promote_entry(
                 raise
 
             # Step 2: Only AFTER destination publish succeeded, optionally remove source entry;
-            # wrap ENTIRE source phase (resolve, read, unlink, republish) under two-store rollback (P1-5!)
+            # wrap ENTIRE source backup + unlink + republish inside try/finally so dst ALWAYS rolls back on any error!
             source_removed = False
             src_pub: dict[str, Any] | None = None
             if remove_source:
                 src_bindings_dir = src_store.memory_dir / "bindings"
                 src_local_bindings_dir = src_store.memory_dir / "bindings.local"
-                src_bindings_backup = _snapshot_bindings_dir(src_bindings_dir)
-                src_local_bindings_backup = _snapshot_bindings_dir(src_local_bindings_dir)
-                src_ptrs_backup = _snapshot_checkout_pointers(s_root, state_base)
+                src_bindings_backup: dict[Path, bytes] | None = None
+                src_local_bindings_backup: dict[Path, bytes] | None = None
+                src_ptrs_backup: dict[Path, str] | None = None
                 src_md: Path | None = None
                 src_raw_backup: bytes | None = None
                 unlinked = False
                 try:
+                    src_bindings_backup = _snapshot_bindings_dir(src_bindings_dir)
+                    src_local_bindings_backup = _snapshot_bindings_dir(src_local_bindings_dir)
+                    src_ptrs_backup = _snapshot_checkout_pointers(s_root, state_base)
                     src_md = resolve_confined_path(src_store.memory_dir, src_entry.rel_path)
                     src_raw_backup = src_md.read_bytes()
                     src_md.unlink()
@@ -230,11 +233,13 @@ def promote_entry(
                     try:
                         if unlinked and src_md is not None and src_raw_backup is not None:
                             atomic_write_text(src_md, src_raw_backup.decode("utf-8"))
-                        _restore_bindings_dir(src_bindings_dir, src_bindings_backup)
-                        _restore_bindings_dir(src_local_bindings_dir, src_local_bindings_backup)
-                        _restore_checkout_pointers(s_root, state_base, src_ptrs_backup)
+                        if src_bindings_backup is not None:
+                            _restore_bindings_dir(src_bindings_dir, src_bindings_backup)
+                        if src_local_bindings_backup is not None:
+                            _restore_bindings_dir(src_local_bindings_dir, src_local_bindings_backup)
+                        if src_ptrs_backup is not None:
+                            _restore_checkout_pointers(s_root, state_base, src_ptrs_backup)
                     finally:
-                        # Guarantee destination rollback even if source restoration fails (P1-5!)
                         _rollback_dst()
                     raise
 

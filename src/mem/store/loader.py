@@ -617,22 +617,29 @@ def resolve_import_source_root(
         )
         if r_arc.returncode != 0 or not r_arc.stdout:
             raise GraphError(f"Failed to read pinned .memory tree from git commit {full_commit[:12]} in {cached}")
-        imm_root = cache_base / ".pinned_trees" / imp.store / full_commit
-        if not (imm_root / ".memory" / "memory.toml").is_file():
-            imm_root.parent.mkdir(parents=True, exist_ok=True)
-            tmp_dir = Path(tempfile.mkdtemp(prefix=f".tree_{full_commit[:12]}_", dir=str(imm_root.parent)))
-            try:
-                with tarfile.open(fileobj=io.BytesIO(r_arc.stdout), mode="r:") as tf:
-                    tf.extractall(path=tmp_dir, filter="data")
-                try:
-                    os.replace(tmp_dir, imm_root)
-                except OSError:
-                    import shutil
-                    shutil.rmtree(tmp_dir, ignore_errors=True)
-            except Exception:
+        tar_sha = hashlib.sha256(r_arc.stdout).hexdigest()[:16]
+        imm_root = cache_base / ".pinned_trees" / imp.store / f"{full_commit}_{tar_sha}"
+        # Always extract freshly from the verified git archive tar into a clean temp dir and swap atomically
+        # (never blindly trust potentially mutated existing .pinned_trees contents! P0-4)
+        imm_root.parent.mkdir(parents=True, exist_ok=True)
+        tmp_dir = Path(tempfile.mkdtemp(prefix=f".tree_{full_commit[:12]}_", dir=str(imm_root.parent)))
+        try:
+            with tarfile.open(fileobj=io.BytesIO(r_arc.stdout), mode="r:") as tf:
+                tf.extractall(path=tmp_dir, filter="data")
+            if imm_root.exists():
                 import shutil
-                shutil.rmtree(tmp_dir, ignore_errors=True)
-                raise
+                old_dir = imm_root.parent / f".old_{full_commit[:12]}_{os.getpid()}"
+                shutil.rmtree(old_dir, ignore_errors=True)
+                try:
+                    os.replace(imm_root, old_dir)
+                except OSError:
+                    shutil.rmtree(imm_root, ignore_errors=True)
+                shutil.rmtree(old_dir, ignore_errors=True)
+            os.replace(tmp_dir, imm_root)
+        except Exception:
+            import shutil
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+            raise
         return imm_root.resolve()
 
     cand = Path(src)
