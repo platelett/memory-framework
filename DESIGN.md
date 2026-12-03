@@ -896,9 +896,17 @@ root, no workspace hooks, and the launcher run as a user would run it:
   `Memory-Task: none`; an assignment was recorded for each, the first answered from an eager
   record without a tool, and the second answered its prompt.
 
-Not run against the real client: the `Subagents` list form (asked to use it, the model on
-1.5.23 reported that `invoke_subagent` offers only single-subagent fields and made two calls
-instead), Auto handoff, and interactive (TUI) sessions.
+- `memory-agy --auto -p` in a bank with one standard task: the routing session wrote a handoff
+  to that task, the launcher ran annotation preflight for it with agy, and the second session
+  answered from that task's memory and named the task.
+- `memory-agy --task all-eager` in the interactive TUI (driven through a pseudo-terminal, one
+  prompt typed): the answer came from two eager records without a tool.
+
+Not run against the real client: the `Subagents` list form. The agy binary contains a tool
+definition with a `Subagents` array, but in a different tool implementation from the one the
+CLI's model reported (single `Prompt`, `Role`, `TypeName`, `Model`, `Workspace`); asked to use
+the list form on 1.5.23, the model made two calls instead. The hook's handling of the list
+form is covered by tests only.
 
 #### Annotation classifier
 
