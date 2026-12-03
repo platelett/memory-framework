@@ -213,10 +213,12 @@ def promote_entry(
                 src_ptrs_backup = _snapshot_checkout_pointers(s_root, state_base)
                 src_md: Path | None = None
                 src_raw_backup: bytes | None = None
+                unlinked = False
                 try:
                     src_md = resolve_confined_path(src_store.memory_dir, src_entry.rel_path)
                     src_raw_backup = src_md.read_bytes()
                     src_md.unlink()
+                    unlinked = True
                     src_pub = publish_bindings(
                         s_root,
                         prune_orphans=True,
@@ -225,12 +227,15 @@ def promote_entry(
                     )
                     source_removed = True
                 except Exception:
-                    if src_md is not None and src_raw_backup is not None:
-                        atomic_write_text(src_md, src_raw_backup.decode("utf-8"))
-                    _restore_bindings_dir(src_bindings_dir, src_bindings_backup)
-                    _restore_bindings_dir(src_local_bindings_dir, src_local_bindings_backup)
-                    _restore_checkout_pointers(s_root, state_base, src_ptrs_backup)
-                    _rollback_dst()
+                    try:
+                        if unlinked and src_md is not None and src_raw_backup is not None:
+                            atomic_write_text(src_md, src_raw_backup.decode("utf-8"))
+                        _restore_bindings_dir(src_bindings_dir, src_bindings_backup)
+                        _restore_bindings_dir(src_local_bindings_dir, src_local_bindings_backup)
+                        _restore_checkout_pointers(s_root, state_base, src_ptrs_backup)
+                    finally:
+                        # Guarantee destination rollback even if source restoration fails (P1-5!)
+                        _rollback_dst()
                     raise
 
             return {

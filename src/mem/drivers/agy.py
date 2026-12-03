@@ -218,35 +218,8 @@ def handle_agy_hook(
                             _save_conv_state(child_id, ch, state_base)
             return {}
 
-        # Strict receipt verification: require run_command invoking `mem `, exact snapshot, exact generation, AND exact conversation_id (P1-4!)
-        if tool_name != "run_command":
-            return {}
-        cmd_line = str(tool_args.get("CommandLine") or "")
-        if "mem " not in cmd_line and not cmd_line.strip().startswith("mem"):
-            return {}
-
-        receipt = extract_receipt_from_tool_output(result_text)
-        if receipt and receipt.get("keys"):
-            with state_lock(f"agy_conv:{conv_id}", base=state_base):
-                cstate = _load_conv_state(conv_id, state_base)
-            expected_snap = str(cstate.get("snapshot_sha") or "")[:12]
-            expected_gen = str(cstate.get("generation_id") or "")
-            rec_snap = str(receipt.get("snapshot") or "")
-            rec_gen = str(receipt.get("generation_id") or "")
-            rec_cid = receipt.get("conversation_id")
-            if not expected_snap or rec_snap != expected_snap:
-                return {}
-            if not expected_gen or rec_gen != expected_gen:
-                return {}
-            if rec_cid != conv_id:
-                return {}
-            items = [{"short_key": str(k)} for k in receipt["keys"]]
-            record_get_receipt(
-                conversation_id=conv_id,
-                generation_id=expected_gen,
-                entries=items,
-                base=state_base,
-            )
+        # P1-4: Never trust command stdout markers for receipt recording — `mem get` records receipts directly
+        # via its trusted CLI channel into `$MEM_STATE_DIR/receipts/`, immune to stdout forgery!
         return {}
 
     if event == "PreInvocation":

@@ -587,7 +587,8 @@ def resolve_import_source_root(
 
     src = imp.source.strip()
     if src.startswith(("git+", "https://", "http://", "ssh://")):
-        # P0-4: Ignore ambient MEM_GIT_CACHE_DIR when allow_ambient_remaps=False (shared publish / freeze)!
+        # P0-4: Ignore ambient MEM_GIT_CACHE_DIR when allow_ambient_remaps=False AND extract immutable snapshot
+        # directly from the pinned Git commit object (`git archive <commit> -- .memory`) so mutable cache edits cannot leak!
         if allow_ambient_remaps and os.environ.get("MEM_GIT_CACHE_DIR", "").strip():
             cache_base = Path(os.environ["MEM_GIT_CACHE_DIR"]).expanduser().resolve()
         else:
@@ -595,19 +596,44 @@ def resolve_import_source_root(
         if not imp.commit:
             raise GraphError(f"Remote import {imp.store!r} ({src}) must pin an explicit commit/tag")
         cached = cache_base / imp.store / imp.commit
-        if not (cached / ".memory" / "memory.toml").is_file():
+        if not cached.is_dir():
             raise GraphError(
                 f"Offline fail-closed: remote import {imp.store!r}@{imp.commit} not materialized in cache {cached}"
             )
-        # Verify cached checkout is a clean git checkout at exact pinned commit (including --ignored! P0-4)
+        import io
         import subprocess
-        r_head = subprocess.run(["git", "-C", str(cached), "rev-parse", "HEAD"], capture_output=True, text=True, check=False)
-        r_stat = subprocess.run(["git", "-C", str(cached), "status", "--porcelain", "--ignored"], capture_output=True, text=True, check=False)
-        if r_head.returncode != 0 or not r_head.stdout.strip().startswith(imp.commit):
-            raise GraphError(f"Cached remote import {cached} HEAD does not match pinned commit {imp.commit!r}")
-        if r_stat.returncode != 0 or r_stat.stdout.strip():
-            raise GraphError(f"Cached remote import {cached} working tree has untracked/ignored/dirty files")
-        return cached.resolve()
+        import tarfile
+        import tempfile
+        r_ver = subprocess.run(
+            ["git", "-C", str(cached), "rev-parse", "--verify", f"{imp.commit}^{{commit}}"],
+            capture_output=True, text=True, check=False,
+        )
+        if r_ver.returncode != 0:
+            raise GraphError(f"Cached remote import {cached} does not contain commit {imp.commit!r}")
+        full_commit = r_ver.stdout.strip()
+        r_arc = subprocess.run(
+            ["git", "-C", str(cached), "archive", "--format=tar", full_commit, ".memory"],
+            capture_output=True, check=False,
+        )
+        if r_arc.returncode != 0 or not r_arc.stdout:
+            raise GraphError(f"Failed to read pinned .memory tree from git commit {full_commit[:12]} in {cached}")
+        imm_root = cache_base / ".pinned_trees" / imp.store / full_commit
+        if not (imm_root / ".memory" / "memory.toml").is_file():
+            imm_root.parent.mkdir(parents=True, exist_ok=True)
+            tmp_dir = Path(tempfile.mkdtemp(prefix=f".tree_{full_commit[:12]}_", dir=str(imm_root.parent)))
+            try:
+                with tarfile.open(fileobj=io.BytesIO(r_arc.stdout), mode="r:") as tf:
+                    tf.extractall(path=tmp_dir, filter="data")
+                try:
+                    os.replace(tmp_dir, imm_root)
+                except OSError:
+                    import shutil
+                    shutil.rmtree(tmp_dir, ignore_errors=True)
+            except Exception:
+                import shutil
+                shutil.rmtree(tmp_dir, ignore_errors=True)
+                raise
+        return imm_root.resolve()
 
     cand = Path(src)
     if not cand.is_absolute():
