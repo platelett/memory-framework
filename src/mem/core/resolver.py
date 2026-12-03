@@ -89,8 +89,8 @@ def resolve_profile_view(
         pin_map = shared_pins if entry.sharing == "shared" else local_pins
         pin_rec = pin_map.get(entry.uri)
 
-        # Strict digest check on pins first
-        if pin_rec is not None:
+        # Strict digest check ONLY for active pins (an `unpinned` tombstone masks inherited pins cleanly without staling built-ins, P1-3)
+        if pin_rec is not None and pin_rec.binding == "pin":
             if pin_rec.digest != entry.content_digest:
                 item = ResolvedEntry(
                     entry=entry,
@@ -100,9 +100,8 @@ def resolve_profile_view(
                 )
                 stale_list.append(item)
                 continue
-            if pin_rec.binding == "pin":
-                resolved.append(ResolvedEntry(entry=entry, binding="pin"))
-                continue
+            resolved.append(ResolvedEntry(entry=entry, binding="pin"))
+            continue
 
         if profile.id == "all-lazy":
             resolved.append(ResolvedEntry(entry=entry, binding="on-demand"))

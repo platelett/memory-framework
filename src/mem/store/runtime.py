@@ -1,12 +1,15 @@
-"""XDG runtime state, NFS-safe host+PID leases, session GC pins, and per-conversation receipts."""
+"""XDG runtime state, flock serialization, NFS-safe host+PID leases, GC pins, and locked receipts (P1-1, P1-4)."""
 
 from __future__ import annotations
 
+import contextlib
+import fcntl
 import hashlib
 import json
 import os
 import socket
 import time
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -49,10 +52,47 @@ def receipts_dir(base: Path | None = None) -> Path:
     return (base or state_root()) / "receipts"
 
 
+def locks_dir(base: Path | None = None) -> Path:
+    return (base or state_root()) / "locks"
+
+
+import threading
+
+_HELD_LOCKS_LOCAL = threading.local()
+
+
+@contextlib.contextmanager
+def state_lock(name: str, *, base: Path | None = None) -> Iterator[None]:
+    """Cross-process flock under $MEM_STATE_DIR/locks/ (re-entrant within the same thread; 0 bytes in `.memory/`)."""
+    ldir = locks_dir(base)
+    ldir.mkdir(parents=True, exist_ok=True)
+    safe = hashlib.sha256(name.encode("utf-8")).hexdigest()[:24]
+    lpath = ldir / f"{safe}.lock"
+    key = str(lpath.resolve())
+    held: dict[str, int] = getattr(_HELD_LOCKS_LOCAL, "held", None)  # type: ignore[assignment]
+    if held is None:
+        held = {}
+        _HELD_LOCKS_LOCAL.held = held
+    if held.get(key, 0) > 0:
+        held[key] += 1
+        try:
+            yield
+        finally:
+            held[key] -= 1
+        return
+    with open(lpath, "a+", encoding="utf-8") as fh:
+        fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+        held[key] = 1
+        try:
+            yield
+        finally:
+            held.pop(key, None)
+            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+
+
 def _proc_start_time(pid: int) -> int | None:
     try:
         stat = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
-        # Field 22 (1-indexed) after closing ')' of comm
         after = stat.rsplit(")", 1)[1].strip().split()
         return int(after[19])
     except Exception:
@@ -94,37 +134,55 @@ def pin_session_snapshot(
     snapshot_sha: str,
     repo_root: Path,
     profile: str,
+    owner_pid: int | None = None,
     base: Path | None = None,
 ) -> Path:
-    """Pin `snapshot_sha` for an active session so GC never deletes it while live (P1-4)."""
-    pdir = pins_dir(base)
-    pdir.mkdir(parents=True, exist_ok=True)
-    safe_sid = hashlib.sha256(session_id.encode("utf-8")).hexdigest()[:24]
-    pin_path = pdir / f"{safe_sid}.json"
-    now_ts = time.time()
-    pid = os.getpid()
-    payload = {
-        "session_id": session_id,
-        "snapshot_sha": snapshot_sha,
-        "repo_root": str(repo_root.resolve()),
-        "checkout_id": checkout_id_for(repo_root),
-        "profile": profile,
-        "hostname": socket.gethostname(),
-        "pid": pid,
-        "start_time": _proc_start_time(pid),
-        "created_at": now_ts,
-        "updated_at": now_ts,
-    }
-    atomic_write_json(pin_path, payload)
-    # Also write checkout lease
-    ldir = leases_dir(repo_root, base)
-    ldir.mkdir(parents=True, exist_ok=True)
-    atomic_write_json(ldir / f"{safe_sid}.json", payload)
-    return pin_path
+    """Pin `snapshot_sha` for an active client process under shared GC lock (P1-1)."""
+    target_pid = int(owner_pid) if (owner_pid and owner_pid > 0) else os.getpid()
+    target_start = _proc_start_time(target_pid)
+    with state_lock("gc_snapshots", base=base):
+        pdir = pins_dir(base)
+        pdir.mkdir(parents=True, exist_ok=True)
+        safe_sid = hashlib.sha256(session_id.encode("utf-8")).hexdigest()[:24]
+        pin_path = pdir / f"{safe_sid}.json"
+        now_ts = time.time()
+        payload = {
+            "session_id": session_id,
+            "snapshot_sha": snapshot_sha,
+            "repo_root": str(repo_root.resolve()),
+            "checkout_id": checkout_id_for(repo_root),
+            "profile": profile,
+            "hostname": socket.gethostname(),
+            "pid": target_pid,
+            "start_time": target_start,
+            "created_at": now_ts,
+            "updated_at": now_ts,
+        }
+        atomic_write_json(pin_path, payload)
+        ldir = leases_dir(repo_root, base)
+        ldir.mkdir(parents=True, exist_ok=True)
+        atomic_write_json(ldir / f"{safe_sid}.json", payload)
+        return pin_path
+
+
+def refresh_session_pin(session_id: str, *, base: Path | None = None) -> bool:
+    """Refresh remote/local pin heartbeat timestamp under GC lock."""
+    with state_lock("gc_snapshots", base=base):
+        safe_sid = hashlib.sha256(session_id.encode("utf-8")).hexdigest()[:24]
+        pin_path = pins_dir(base) / f"{safe_sid}.json"
+        if not pin_path.is_file():
+            return False
+        try:
+            rec = json.loads(pin_path.read_text(encoding="utf-8"))
+        except Exception:
+            return False
+        rec["updated_at"] = time.time()
+        atomic_write_json(pin_path, rec)
+        return True
 
 
 def active_pinned_snapshots(base: Path | None = None) -> set[str]:
-    """Return all snapshot SHAs currently pinned by live sessions (pruning dead local pins)."""
+    """Return all snapshot SHAs currently pinned by live sessions (caller should hold `gc_snapshots` lock)."""
     pdir = pins_dir(base)
     if not pdir.is_dir():
         return set()
@@ -151,29 +209,30 @@ def record_get_receipt(
     entries: list[dict[str, str]],
     base: Path | None = None,
 ) -> Path:
-    """Record `mem get` retrievals keyed strictly by `(conversation_id, generation_id)` (P1-9)."""
-    rdir = receipts_dir(base)
-    rdir.mkdir(parents=True, exist_ok=True)
+    """Record `mem get` retrievals keyed strictly by `(conversation_id, generation_id)` under flock (P1-4)."""
     key = hashlib.sha256(f"{conversation_id}\0{generation_id}".encode("utf-8")).hexdigest()[:24]
-    rpath = rdir / f"{key}.json"
-    existing: dict[str, Any] = {
-        "conversation_id": conversation_id,
-        "generation_id": generation_id,
-        "loaded": [],
-    }
-    if rpath.is_file():
-        try:
-            existing = json.loads(rpath.read_text(encoding="utf-8"))
-        except Exception:
-            pass
-    seen = {item.get("short_key") for item in existing.get("loaded", []) if isinstance(item, dict)}
-    for item in entries:
-        if item.get("short_key") not in seen:
-            existing.setdefault("loaded", []).append(item)
-            seen.add(item.get("short_key"))
-    existing["updated_at"] = time.time()
-    atomic_write_json(rpath, existing)
-    return rpath
+    with state_lock(f"receipt:{key}", base=base):
+        rdir = receipts_dir(base)
+        rdir.mkdir(parents=True, exist_ok=True)
+        rpath = rdir / f"{key}.json"
+        existing: dict[str, Any] = {
+            "conversation_id": conversation_id,
+            "generation_id": generation_id,
+            "loaded": [],
+        }
+        if rpath.is_file():
+            try:
+                existing = json.loads(rpath.read_text(encoding="utf-8"))
+            except Exception:
+                pass
+        seen = {item.get("short_key") for item in existing.get("loaded", []) if isinstance(item, dict)}
+        for item in entries:
+            if item.get("short_key") not in seen:
+                existing.setdefault("loaded", []).append(item)
+                seen.add(item.get("short_key"))
+        existing["updated_at"] = time.time()
+        atomic_write_json(rpath, existing)
+        return rpath
 
 
 def read_get_receipt(

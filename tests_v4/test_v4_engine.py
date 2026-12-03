@@ -261,27 +261,27 @@ def test_frozen_manifest_offline_cold_start_and_security_boundary(tmp_path: Path
         state_base=state,
     )
 
-    # Freeze into bundle dir, then DELETE live repo & use EMPTY XDG state (P0-1 & P0-2!)
+    # Freeze via CLI-equivalent manifest with real manifest_sha256 + engine_digest, then DELETE live repo & use EMPTY XDG state (P0-1 & P0-2!)
+    from mem.store.loader import compute_engine_digest
+    import hashlib
     bundle = tmp_path / "arena_bundle"
     snap_sha, snap_dir = materialize_frozen_bundle(repo, bundle_dir=bundle / "snapshots", profile="op-dev")
+    fm_body = {
+        "schema": 4,
+        "profile": "op-dev",
+        "snapshot_sha": snap_sha,
+        "snapshot_dir": str(snap_dir),
+        "allowed_stores": {"demo": {"root": str(repo)}},
+        "allowed_profiles": ["op-dev", "none"],
+        "writable": False,
+        "allow_imports_override": False,
+        "allow_remote_fetch": False,
+        "allow_local_overlay": False,
+        "engine_digest": compute_engine_digest(),
+    }
+    fm_body["manifest_sha256"] = hashlib.sha256(json.dumps(fm_body, sort_keys=True).encode("utf-8")).hexdigest()
     fm_path = bundle / "frozen_manifest.json"
-    fm_path.write_text(
-        json.dumps(
-            {
-                "schema": 4,
-                "profile": "op-dev",
-                "snapshot_sha": snap_sha,
-                "snapshot_dir": str(snap_dir),
-                "allowed_stores": {"demo": {"root": str(repo)}},
-                "allowed_profiles": ["op-dev", "none"],
-                "writable": False,
-                "allow_imports_override": False,
-                "allow_remote_fetch": False,
-                "allow_local_overlay": False,
-            }
-        ),
-        encoding="utf-8",
-    )
+    fm_path.write_text(json.dumps(fm_body, indent=2, sort_keys=True), encoding="utf-8")
     shutil.rmtree(repo)
     empty_state = tmp_path / "empty_xdg"
 
@@ -350,36 +350,55 @@ def test_agy_hook_coexistence_and_sibling_receipt_isolation(tmp_path: Path) -> N
     publish_store_snapshots(repo, state_base=state)
 
     # Inactive without MEM_AGY_HOOKS=1 (coexists with v3 MEMORY_AGY_HOOKS=1!)
-    assert handle_agy_hook("PreInvocation", {"conversation_id": "c1"}, env={"MEMORY_AGY_HOOKS": "1"}, state_base=state) == {
-        "continue": True
-    }
+    assert handle_agy_hook("PreInvocation", {"conversationId": "c1"}, env={"MEMORY_AGY_HOOKS": "1"}, state_base=state) == {}
+    assert handle_agy_hook("PreToolUse", {"conversationId": "c1"}, env={"MEMORY_AGY_HOOKS": "1"}, state_base=state) == {"decision": "allow"}
+
+    # Dual activation MUST fail closed (P0-6!)
+    with pytest.raises(FrozenPolicyError, match="Both MEM_AGY_HOOKS=1"):
+        handle_agy_hook("PreInvocation", {"conversationId": "c1"}, env={"MEM_AGY_HOOKS": "1", "MEMORY_AGY_HOOKS": "1"}, state_base=state)
 
     env = {"MEM_AGY_HOOKS": "1", "MEM_WORKSPACE": str(repo), "MEM_PROFILE": "all-lazy"}
-    # PreToolUse blocks invoke_subagent without Memory-Profile line
-    blk = handle_agy_hook("PreToolUse", {"tool_name": "invoke_subagent", "tool_input": {"Prompt": "do work"}}, env=env, state_base=state)
-    assert blk["continue"] is False
-    ok = handle_agy_hook(
+    # PreToolUse native camelCase envelope blocks invoke_subagent without Memory-Profile line
+    blk = handle_agy_hook(
         "PreToolUse",
-        {"tool_name": "invoke_subagent", "tool_input": {"Prompt": "Memory-Profile: all-lazy\ndo work"}},
+        {"conversationId": "root", "toolCall": {"id": "tc1", "name": "invoke_subagent", "args": {"Prompt": "do work"}}},
         env=env,
         state_base=state,
     )
-    assert ok["continue"] is True
+    assert blk["decision"] == "deny"
+    ok = handle_agy_hook(
+        "PreToolUse",
+        {"conversationId": "root", "toolCall": {"id": "tc2", "name": "invoke_subagent", "args": {"Prompt": "Memory-Profile: all-lazy\ndo work"}}},
+        env=env,
+        state_base=state,
+    )
+    assert ok["decision"] == "allow"
 
     # Two sibling conversations share launch but load DIFFERENT on-demand entries (P1-9!)
-    r1 = handle_agy_hook("PreInvocation", {"conversation_id": "sib-1", "transcript_text": ""}, env=env, state_base=state)
-    r2 = handle_agy_hook("PreInvocation", {"conversation_id": "sib-2", "transcript_text": ""}, env=env, state_base=state)
-    assert "systemMessage" in r1 and "systemMessage" in r2
+    r1 = handle_agy_hook("PreInvocation", {"conversationId": "sib-1", "rootConversationId": "sib-1", "transcript_text": ""}, env=env, state_base=state)
+    r2 = handle_agy_hook("PreInvocation", {"conversationId": "sib-2", "rootConversationId": "sib-2", "transcript_text": ""}, env=env, state_base=state)
+    assert "injectSteps" in r1 and "injectSteps" in r2
 
     got_a = execute_get(queries=["When A"], repo_root=repo, state_base=state)
     got_b = execute_get(queries=["When B"], repo_root=repo, state_base=state)
-    handle_agy_hook("PostToolUse", {"conversation_id": "sib-1", "tool_output": got_a["text"]}, env=env, state_base=state)
-    handle_agy_hook("PostToolUse", {"conversation_id": "sib-2", "tool_output": got_b["text"]}, env=env, state_base=state)
+    handle_agy_hook(
+        "PostToolUse",
+        {"conversationId": "sib-1", "toolCall": {"name": "run_command", "args": {"CommandLine": "mem get 'When A'"}}, "result": got_a["text"]},
+        env=env,
+        state_base=state,
+    )
+    handle_agy_hook(
+        "PostToolUse",
+        {"conversationId": "sib-2", "toolCall": {"name": "run_command", "args": {"CommandLine": "mem get 'When B'"}}, "result": got_b["text"]},
+        env=env,
+        state_base=state,
+    )
 
-    # Simulate compaction on sib-1 (empty transcript) -> MUST reload ONLY BODY_A, NEVER BODY_B!
-    re1 = handle_agy_hook("PreInvocation", {"conversation_id": "sib-1", "transcript_text": "compacted"}, env=env, state_base=state)
-    assert "BODY_A" in re1["systemMessage"]
-    assert "BODY_B" not in re1["systemMessage"]
+    # Simulate compaction on sib-1 -> MUST reload ONLY BODY_A, NEVER BODY_B!
+    re1 = handle_agy_hook("PreInvocation", {"conversationId": "sib-1", "rootConversationId": "sib-1", "transcript_text": "compacted"}, env=env, state_base=state)
+    re1_txt = re1["injectSteps"][0]["systemMessage"]["systemMessage"]
+    assert "BODY_A" in re1_txt
+    assert "BODY_B" not in re1_txt
 
 
 def test_atomic_promote_evidence_gate_and_rollback(tmp_path: Path) -> None:
@@ -390,7 +409,7 @@ def test_atomic_promote_evidence_gate_and_rollback(tmp_path: Path) -> None:
         "cannbench",
         entries=[
             {"scope": "draft", "slug": "unbacked", "title": "Unbacked", "authority": "reference", "when": "When U", "body": "Just a guess."},
-            {"scope": "draft", "slug": "backed", "title": "Backed", "authority": "reference", "when": "When B", "body": "Silicon-verified on 950DT: 503 B/cyc."},
+            {"scope": "draft", "slug": "backed", "title": "Backed", "authority": "reference", "when": "When B", "body": "- **Provenance**: `silicon-verified` on 950DT: 503 B/cyc."},
         ],
         profiles=[],
     )

@@ -1,4 +1,4 @@
-"""Shared driver primitives for prepare, render, get, and compaction re-injection (composition-based)."""
+"""Shared driver primitives with strict fail-closed frozen visibility, owner PID pinning & verified receipts."""
 
 from __future__ import annotations
 
@@ -12,7 +12,7 @@ from typing import Any
 
 from mem import API_VERSION
 from mem.core.errors import FrozenPolicyError, LookupError, PublishError
-from mem.core.model import BindingKind, Entry, Profile, ResolvedEntry, ResolvedView
+from mem.core.model import Entry, Profile, ResolvedEntry, ResolvedView
 from mem.core.render import render_entry_detail, render_view_markdown
 from mem.core.resolver import lookup_entries
 from mem.store.loader import FrozenManifest
@@ -60,9 +60,39 @@ def _view_from_manifest(manifest: dict[str, Any], profile_id: str) -> ResolvedVi
     )
 
 
-def _available_profile_summaries(manifest: dict[str, Any]) -> list[tuple[str, str]]:
+def visible_entries_for_profile(
+    manifest: dict[str, Any],
+    *,
+    profile: str | None,
+    frozen: FrozenManifest | None,
+) -> list[Entry]:
+    """Single fail-closed visibility filter shared across `get`, `find`, `export`, and `render` (P0-3)."""
+    if frozen is not None:
+        eff_profile = profile or frozen.profile
+        if eff_profile not in frozen.allowed_profiles:
+            raise FrozenPolicyError(
+                f"Profile {eff_profile!r} is forbidden by frozen manifest (allowed: {sorted(frozen.allowed_profiles)})"
+            )
+        view = _view_from_manifest(manifest, eff_profile)
+        return [r.entry for r in view.entries if r.binding != "omit"]
+
+    entries = manifest_entries(manifest)
+    if profile is not None:
+        view = _view_from_manifest(manifest, profile)
+        vis_uris = {r.entry.uri for r in view.entries if r.binding != "omit"}
+        return [e for e in entries if e.uri in vis_uris]
+    return entries
+
+
+def _available_profile_summaries(
+    manifest: dict[str, Any],
+    *,
+    frozen: FrozenManifest | None = None,
+) -> list[tuple[str, str]]:
     out: list[tuple[str, str]] = []
     for pid, pinfo in sorted((manifest.get("profiles") or {}).items()):
+        if frozen is not None and pid not in frozen.allowed_profiles:
+            continue
         out.append((pid, str(pinfo["profile"]["title"])))
     return out
 
@@ -78,7 +108,7 @@ def render_profile_payload(
     require_fresh: bool = True,
     injection_id: str | None = None,
 ) -> dict[str, Any]:
-    """Render a profile from an immutable published snapshot or frozen manifest (0 writes to `.memory/`)."""
+    """Render a profile from an immutable published snapshot or verified frozen manifest (0 writes to `.memory/`)."""
     if frozen is not None and profile not in frozen.allowed_profiles:
         raise FrozenPolicyError(
             f"Profile {profile!r} is not permitted by frozen manifest (allowed: {sorted(frozen.allowed_profiles)})"
@@ -111,9 +141,10 @@ def render_profile_payload(
         snapshot_sha=snap_sha,
         get_cmd_prefix=get_prefix,
         write_confirmation=str(manifest.get("write_confirmation") or "confirm-structural"),
-        available_profiles=_available_profile_summaries(manifest),
+        available_profiles=_available_profile_summaries(manifest, frozen=frozen),
         injection_id=injection_id,
     )
+    visible_entries = [r for r in view.entries if r.binding != "omit"]
     return {
         "api_version": API_VERSION,
         "store": view.store,
@@ -141,7 +172,7 @@ def render_profile_payload(
                 "title": r.entry.title,
                 "when": r.entry.when,
             }
-            for r in view.entries
+            for r in visible_entries
         ],
     }
 
@@ -153,10 +184,11 @@ def prepare_session_payload(
     mode: str = "mainline",
     client: str = "codex",
     session_id: str | None = None,
+    owner_pid: int | None = None,
     state_base: Path | None = None,
     frozen: FrozenManifest | None = None,
 ) -> dict[str, Any]:
-    """Versioned `mem prepare --json` contract consumed by `codex-subagent`, `agy`, and `claude` (P1-9)."""
+    """Versioned `mem prepare --json` contract consumed by `codex-subagent`, `agy`, and `claude` (P1-1, P1-9)."""
     if mode not in ("mainline", "readonly"):
         raise LookupError(f"Unsupported mode {mode!r} (expected 'mainline' or 'readonly')")
     if frozen is not None and mode != "readonly":
@@ -171,13 +203,13 @@ def prepare_session_payload(
         require_fresh=True,
     )
     snap_sha = rendered["snapshot_sha"]
-    sid = session_id or f"{client}-{os.getpid()}-{time.time_ns()}"
+    sid = session_id or f"{client}-{owner_pid or os.getpid()}-{time.time_ns()}"
     gen_id = hashlib.sha256(f"{sid}\0{snap_sha}\0{profile}".encode("utf-8")).hexdigest()[:12]
 
     eff_cwd = (
         str(Path(repo_root).expanduser().resolve())
         if repo_root is not None
-        else str(frozen.snapshot_dir.parent if frozen is not None else Path.cwd().resolve())
+        else str(Path.cwd().resolve())
     )
     if frozen is None and repo_root is not None:
         pin_session_snapshot(
@@ -185,6 +217,7 @@ def prepare_session_payload(
             snapshot_sha=snap_sha,
             repo_root=Path(repo_root).expanduser().resolve(),
             profile=profile,
+            owner_pid=owner_pid,
             base=state_base,
         )
 
@@ -197,7 +230,7 @@ def prepare_session_payload(
         "MEM_SESSION_ID": sid,
         "MEM_GENERATION_ID": gen_id,
     }
-    if repo_root is not None:
+    if repo_root is not None and frozen is None:
         env["MEM_WORKSPACE"] = eff_cwd
     if frozen is not None:
         env["MEM_FROZEN_MANIFEST"] = str(frozen.path)
@@ -209,6 +242,7 @@ def prepare_session_payload(
         "client": client,
         "effective_cwd": eff_cwd,
         "workspace": eff_cwd,
+        "memory_source": str(frozen.path) if frozen is not None else eff_cwd,
         "store": rendered["store"],
         "profile": profile,
         "mode": mode,
@@ -232,7 +266,7 @@ def execute_get(
     state_base: Path | None = None,
     frozen: FrozenManifest | None = None,
 ) -> dict[str, Any]:
-    """Execute `mem get` against an immutable snapshot, recording `(conversation_id, generation_id)` receipts."""
+    """Execute `mem get` against an immutable snapshot with fail-closed frozen visibility (P0-3, P1-4)."""
     manifest = load_published_manifest(
         repo_root=repo_root,
         snapshot_sha=snapshot_sha,
@@ -241,14 +275,7 @@ def execute_get(
         frozen=frozen,
     )
     snap_sha = str(manifest.get("snapshot_sha") or snapshot_sha or "unknown")
-    entries = manifest_entries(manifest)
-
-    # If profile is specified (or frozen manifest active), restrict lookup strictly to that profile's visible entries!
-    eff_profile = profile or (frozen.profile if frozen is not None else None)
-    if eff_profile and eff_profile in (manifest.get("profiles") or {}):
-        view = _view_from_manifest(manifest, eff_profile)
-        visible_uris = {r.entry.uri for r in view.entries if r.binding != "omit"}
-        entries = [e for e in entries if e.uri in visible_uris]
+    entries = visible_entries_for_profile(manifest, profile=profile, frozen=frozen)
 
     matched, misses = lookup_entries(entries, queries)
     if misses:
@@ -260,7 +287,7 @@ def execute_get(
     ]
     cid = conversation_id or os.environ.get("MEM_CONVERSATION_ID", "").strip()
     gid = generation_id or os.environ.get("MEM_GENERATION_ID", "").strip() or snap_sha[:12]
-    if cid and frozen is None:
+    if cid:
         record_get_receipt(
             conversation_id=cid,
             generation_id=gid,
@@ -288,7 +315,7 @@ def execute_get(
 
 
 def extract_receipt_from_tool_output(output_text: str) -> dict[str, Any] | None:
-    """Parse structured `mem get` receipt marker emitted into tool output (P1-9)."""
+    """Parse structured `mem get` receipt marker emitted into tool output."""
     m = RECEIPT_MARKER_RE.search(output_text or "")
     if not m:
         return None
@@ -304,6 +331,7 @@ def build_reloaded_entries_section(
     conversation_id: str,
     generation_id: str,
     snapshot_sha: str,
+    profile: str | None = None,
     repo_root: Path | str | None = None,
     state_base: Path | None = None,
     frozen: FrozenManifest | None = None,
@@ -322,6 +350,7 @@ def build_reloaded_entries_section(
     res = execute_get(
         queries=keys,
         repo_root=repo_root,
+        profile=profile,
         snapshot_sha=snapshot_sha,
         state_base=state_base,
         frozen=frozen,

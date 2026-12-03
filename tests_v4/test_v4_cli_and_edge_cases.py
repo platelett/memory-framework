@@ -143,14 +143,15 @@ def test_cli_full_lifecycle_zero_write_and_workspace_status(tmp_path: Path) -> N
         assert r_ws.returncode == 0, r_ws.stderr
         assert json.loads(r_ws.stdout)["members"][0]["store"] == "demo"
 
-        # Hook CLI stdin/stdout protocol
+        # Hook CLI stdin/stdout protocol (native agy camelCase envelope!)
         r_hk = _run_mem(
             "hook", "agy", "PreInvocation",
             env_extra={**env, "MEM_AGY_HOOKS": "1", "MEM_WORKSPACE": str(repo), "MEM_PROFILE": "op-dev"},
-            stdin_text=json.dumps({"conversation_id": "conv-cli-1", "transcript_text": ""}),
+            stdin_text=json.dumps({"conversationId": "conv-cli-1", "rootConversationId": "conv-cli-1", "transcript_text": ""}),
         )
         assert r_hk.returncode == 0, r_hk.stderr
-        assert "128 B subbank period" in json.loads(r_hk.stdout)["systemMessage"]
+        hk_out = json.loads(r_hk.stdout)
+        assert "128 B subbank period" in hk_out["injectSteps"][0]["systemMessage"]["systemMessage"]
     finally:
         for dirpath, _, _ in os.walk(repo / ".memory"):
             os.chmod(dirpath, 0o755)

@@ -1,7 +1,8 @@
-"""Store loading, DAG import resolution, frozen-manifest security gate, and workspace discovery."""
+"""Store loading, strict symlink-free frozen verification, transitive DAG import closure, and workspace discovery."""
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 from dataclasses import dataclass
@@ -9,7 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from mem.core.errors import FrozenPolicyError, GraphError, SchemaError, ValidationError
-from mem.core.graph import filter_imported_entries, validate_import_dag
+from mem.core.graph import filter_imported_entries, matches_any_scope, validate_import_dag
 from mem.core.model import (
     AUTHORITIES,
     BINDING_KINDS,
@@ -25,18 +26,73 @@ from mem.core.model import (
     ProfileBindings,
     SharingKind,
     StoreConfig,
+    canonical_json,
 )
 
-from .io import load_toml_file, parse_frontmatter_markdown, resolve_confined_path
+from .io import has_symlink_component, load_toml_file, parse_frontmatter_markdown, resolve_confined_path
+
+
+def compute_engine_digest() -> str:
+    """Deterministic SHA-256 over installed `src/mem/` Python source files (P0-2)."""
+    pkg_root = Path(__file__).resolve().parents[1]
+    h = hashlib.sha256()
+    for py in sorted(pkg_root.rglob("*.py")):
+        rel = py.relative_to(pkg_root).as_posix()
+        h.update(rel.encode("utf-8"))
+        h.update(b"\0")
+        h.update(py.read_bytes())
+        h.update(b"\0")
+    return h.hexdigest()
+
+
+def _assert_no_symlinks_in_path(path: Path) -> None:
+    """Reject any symlink component along an absolute path (P0-2/P0-4)."""
+    p = path.expanduser()
+    if not p.is_absolute():
+        p = Path.cwd() / p
+    # Check each prefix from filesystem root down to `p`
+    cur = Path(p.anchor)
+    for part in p.parts[1:]:
+        cur = cur / part
+        if cur.is_symlink():
+            raise FrozenPolicyError(f"Symlink component rejected in verified path: {cur}")
+
+
+def _assert_confined_no_symlink(base: Path, target: Path, *, label: str) -> None:
+    if target.is_symlink() or has_symlink_component(base, target):
+        raise ValidationError(f"Symlink {label} rejected: {target}")
+
+
+def _read_regular_bytes_nofollow(path: Path) -> bytes:
+    """Open a regular file with O_NOFOLLOW after verifying no symlink ancestors."""
+    _assert_no_symlinks_in_path(path)
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(str(path), flags)
+    except OSError as exc:
+        raise FrozenPolicyError(f"Cannot safely open {path}: {exc}") from exc
+    try:
+        st = os.fstat(fd)
+        if not os.path.stat.S_ISREG(st.st_mode):
+            raise FrozenPolicyError(f"Path is not a regular file: {path}")
+        with os.fdopen(fd, "rb") as fh:
+            return fh.read()
+    except Exception:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        raise
 
 
 @dataclass(frozen=True)
 class FrozenManifest:
-    """Grader-owned immutable security boundary for Arena & deterministic replay (P0-2)."""
+    """Grader-owned cryptographically verified immutable security boundary (P0-2)."""
 
     path: Path
     schema: int
     profile: str
+    snapshot_sha: str
     snapshot_dir: Path
     allowed_stores: dict[str, dict[str, Any]]
     allowed_profiles: frozenset[str]
@@ -46,52 +102,125 @@ class FrozenManifest:
     allow_local_overlay: bool = False
     engine_digest: str = ""
     manifest_sha256: str = ""
+    outer_file_sha256: str = ""
+    verified_snapshot_manifest: dict[str, Any] | None = None
 
 
-def load_frozen_manifest(path: Path | str) -> FrozenManifest:
-    p = Path(path).expanduser().resolve()
-    if not p.is_file():
-        raise FrozenPolicyError(f"Frozen manifest does not exist: {p}")
+def verify_frozen_manifest(
+    path: Path | str,
+    *,
+    expected_outer_sha256: str | None = None,
+    verify_engine: bool = True,
+) -> FrozenManifest:
+    """Shared cryptographic verifier for runtime `mem` and Arena `grade` (P0-2).
+
+    Verifies:
+      1. No symlinks in outer manifest path, snapshot_dir, or inner manifest.json (O_NOFOLLOW).
+      2. Optional grader-pinned `expected_outer_sha256` against exact outer file bytes.
+      3. `manifest_sha256` self-digest against outer JSON (excluding `manifest_sha256`).
+      4. Policy flags strictly disallow writes, local overlays, import overrides, remote fetches.
+      5. Inner `snapshot_dir/manifest.json` canonical SHA-256 matches `outer.snapshot_sha`,
+         `inner.snapshot_sha`, and `snapshot_dir.name`.
+      6. `engine_digest` matches currently executing `mem` engine when present & `verify_engine=True`.
+      7. `MEM_IMPORT_MAP` is absent from environment.
+    """
+    p = Path(path).expanduser()
+    if not p.is_absolute():
+        p = Path.cwd() / p
+    raw_outer = _read_regular_bytes_nofollow(p)
+    outer_file_sha = hashlib.sha256(raw_outer).hexdigest()
+    if expected_outer_sha256 and outer_file_sha != expected_outer_sha256:
+        raise FrozenPolicyError(
+            f"Frozen manifest outer SHA-256 mismatch ({outer_file_sha[:12]} != {expected_outer_sha256[:12]})"
+        )
     try:
-        raw = p.read_text(encoding="utf-8")
-        data = json.loads(raw)
+        data = json.loads(raw_outer.decode("utf-8"))
     except Exception as exc:
-        raise FrozenPolicyError(f"Invalid frozen manifest {p}: {exc}") from exc
+        raise FrozenPolicyError(f"Invalid frozen manifest JSON {p}: {exc}") from exc
     if not isinstance(data, dict) or data.get("schema") != 4:
         raise FrozenPolicyError(f"Frozen manifest must be schema=4 JSON: {p}")
+
+    # Mandatory manifest_sha256 verification (P0-2!)
+    claimed_manifest_sha = str(data.get("manifest_sha256") or "")
+    if not claimed_manifest_sha:
+        raise FrozenPolicyError(f"Frozen manifest missing mandatory manifest_sha256: {p}")
+    body_without_sig = {k: v for k, v in data.items() if k != "manifest_sha256"}
+    recomputed_manifest_sha = hashlib.sha256(
+        json.dumps(body_without_sig, sort_keys=True).encode("utf-8")
+    ).hexdigest()
+    if claimed_manifest_sha != recomputed_manifest_sha:
+        raise FrozenPolicyError(
+            f"Frozen manifest tampered (manifest_sha256 {claimed_manifest_sha[:12]} != {recomputed_manifest_sha[:12]})"
+        )
+
     if data.get("writable", False):
         raise FrozenPolicyError("Frozen manifest cannot grant writable=true")
     if data.get("allow_imports_override", False):
         raise FrozenPolicyError("Frozen manifest cannot grant allow_imports_override=true")
     if data.get("allow_local_overlay", False):
         raise FrozenPolicyError("Frozen manifest cannot grant allow_local_overlay=true")
-    snap_raw = data.get("snapshot_dir")
-    if not snap_raw:
-        raise FrozenPolicyError("Frozen manifest missing snapshot_dir")
-    snap_dir = Path(str(snap_raw))
+    if data.get("allow_remote_fetch", False):
+        raise FrozenPolicyError("Frozen manifest cannot grant allow_remote_fetch=true")
+
+    if os.environ.get("MEM_IMPORT_MAP"):
+        raise FrozenPolicyError("MEM_IMPORT_MAP is forbidden under --frozen-manifest")
+
+    snap_raw = str(data.get("snapshot_dir") or "").strip()
+    expected_snap_sha = str(data.get("snapshot_sha") or "").strip()
+    if not snap_raw or not expected_snap_sha:
+        raise FrozenPolicyError("Frozen manifest missing snapshot_dir or snapshot_sha")
+    snap_dir = Path(snap_raw)
     if not snap_dir.is_absolute():
-        snap_dir = (p.parent / snap_dir).resolve()
-    else:
-        snap_dir = snap_dir.resolve()
+        snap_dir = p.parent / snap_dir
+    _assert_no_symlinks_in_path(snap_dir)
     if not snap_dir.is_dir():
         raise FrozenPolicyError(f"Frozen manifest snapshot_dir missing: {snap_dir}")
+    if snap_dir.name != expected_snap_sha:
+        raise FrozenPolicyError(
+            f"Frozen snapshot_dir name {snap_dir.name!r} does not match snapshot_sha {expected_snap_sha!r}"
+        )
+
+    # Cryptographically verify INNER snapshot manifest.json bytes (P0-2!)
+    inner_path = snap_dir / "manifest.json"
+    raw_inner = _read_regular_bytes_nofollow(inner_path)
+    try:
+        inner_data = json.loads(raw_inner.decode("utf-8"))
+    except Exception as exc:
+        raise FrozenPolicyError(f"Corrupt inner snapshot manifest {inner_path}: {exc}") from exc
+    if not isinstance(inner_data, dict):
+        raise FrozenPolicyError(f"Inner snapshot manifest must be a JSON object: {inner_path}")
+    inner_claimed_sha = str(inner_data.get("snapshot_sha") or "")
+    inner_body = {k: v for k, v in inner_data.items() if k != "snapshot_sha"}
+    recomputed_inner_sha = hashlib.sha256(canonical_json(inner_body).encode("utf-8")).hexdigest()
+    if inner_claimed_sha != expected_snap_sha or recomputed_inner_sha != expected_snap_sha:
+        raise FrozenPolicyError(
+            f"Inner snapshot manifest tampered ({recomputed_inner_sha[:12]} != expected {expected_snap_sha[:12]})"
+        )
+    if inner_data.get("include_local", False):
+        raise FrozenPolicyError("Frozen snapshot cannot contain host-local entries (include_local=true)")
+
+    engine_digest = str(data.get("engine_digest") or "")
+    if verify_engine and engine_digest:
+        actual_engine = compute_engine_digest()
+        if engine_digest != actual_engine:
+            raise FrozenPolicyError(
+                f"Engine digest mismatch ({actual_engine[:12]} != pinned {engine_digest[:12]})"
+            )
 
     allowed_stores = data.get("allowed_stores")
     if not isinstance(allowed_stores, dict) or not allowed_stores:
         raise FrozenPolicyError("Frozen manifest missing allowed_stores")
-    allowed_profiles = frozenset(str(x) for x in (data.get("allowed_profiles") or [data.get("profile")]))
     profile = str(data.get("profile") or "")
+    raw_allowed = data.get("allowed_profiles") or [profile]
+    allowed_profiles = frozenset(str(x) for x in raw_allowed)
     if not profile or profile not in allowed_profiles:
         raise FrozenPolicyError(f"Frozen manifest default profile {profile!r} not in allowed_profiles")
-
-    # Reject ambient remap env vars immediately under frozen manifest (P0-2)
-    if os.environ.get("MEM_IMPORT_MAP"):
-        raise FrozenPolicyError("MEM_IMPORT_MAP is forbidden under --frozen-manifest")
 
     return FrozenManifest(
         path=p,
         schema=4,
         profile=profile,
+        snapshot_sha=expected_snap_sha,
         snapshot_dir=snap_dir,
         allowed_stores=allowed_stores,
         allowed_profiles=allowed_profiles,
@@ -99,9 +228,15 @@ def load_frozen_manifest(path: Path | str) -> FrozenManifest:
         allow_imports_override=False,
         allow_remote_fetch=False,
         allow_local_overlay=False,
-        engine_digest=str(data.get("engine_digest") or ""),
-        manifest_sha256=str(data.get("manifest_sha256") or ""),
+        engine_digest=engine_digest,
+        manifest_sha256=claimed_manifest_sha,
+        outer_file_sha256=outer_file_sha,
+        verified_snapshot_manifest=inner_data,
     )
+
+
+def load_frozen_manifest(path: Path | str) -> FrozenManifest:
+    return verify_frozen_manifest(path, verify_engine=True)
 
 
 def active_frozen_manifest(explicit_path: str | Path | None = None) -> FrozenManifest | None:
@@ -131,12 +266,12 @@ class LoadedStore:
     local_config: dict[str, Any]
 
 
-def _validate_scope_path(scope: str, path: Path) -> None:
+def validate_scope_path(scope: str, context: str | Path = "") -> None:
     if not scope:
-        raise SchemaError(f"Entry must live under a scope subdirectory (not flat entries/): {path}")
+        raise SchemaError(f"Entry must live under a scope subdirectory (not flat entries/): {context}")
     for seg in scope.split("/"):
         if not SCOPE_SEG_RE.match(seg):
-            raise SchemaError(f"Invalid scope segment {seg!r} in {path}")
+            raise SchemaError(f"Invalid scope segment {seg!r} in {context}")
 
 
 def _load_entries_dir(
@@ -148,12 +283,10 @@ def _load_entries_dir(
     base = memory_dir / subdir_name
     if not base.exists():
         return {}
-    if base.is_symlink():
-        raise ValidationError(f"Symlink entries directory rejected: {base}")
+    _assert_confined_no_symlink(memory_dir, base, label=f"{subdir_name} directory")
     out: dict[str, Entry] = {}
     for md in sorted(base.rglob("*.md")):
-        if md.is_symlink():
-            raise ValidationError(f"Symlink entry file rejected: {md}")
+        _assert_confined_no_symlink(memory_dir, md, label="entry file")
         rel_under_entries = md.relative_to(base)
         slug = md.stem
         if not SLUG_RE.match(slug):
@@ -161,7 +294,7 @@ def _load_entries_dir(
         scope = rel_under_entries.parent.as_posix()
         if scope == ".":
             scope = ""
-        _validate_scope_path(scope, md)
+        validate_scope_path(scope, md)
 
         meta, body = parse_frontmatter_markdown(md)
         title = str(meta.get("title") or "").strip()
@@ -204,12 +337,14 @@ def _load_entries_dir(
 
 def _load_profiles_dir(store_id: str, memory_dir: Path) -> dict[str, Profile]:
     pdir = memory_dir / "profiles"
+    if not pdir.exists():
+        return {}
+    _assert_confined_no_symlink(memory_dir, pdir, label="profiles directory")
     if not pdir.is_dir():
         return {}
     profiles: dict[str, Profile] = {}
     for pfile in sorted(pdir.glob("*.toml")):
-        if pfile.is_symlink():
-            raise ValidationError(f"Symlink profile file rejected: {pfile}")
+        _assert_confined_no_symlink(memory_dir, pfile, label="profile file")
         data = load_toml_file(pfile)
         pid = str(data.get("id") or pfile.stem).strip()
         if pid != pfile.stem or not PROFILE_ID_RE.match(pid):
@@ -235,9 +370,10 @@ def _load_profiles_dir(store_id: str, memory_dir: Path) -> dict[str, Profile]:
     return profiles
 
 
-def _load_pins_file(path: Path) -> dict[str, BindingRecord]:
-    if not path.is_file():
+def _load_pins_file(memory_dir: Path, path: Path) -> dict[str, BindingRecord]:
+    if not path.exists():
         return {}
+    _assert_confined_no_symlink(memory_dir, path, label="pins file")
     data = load_toml_file(path)
     entries_tbl = data.get("entries") or {}
     if not isinstance(entries_tbl, dict):
@@ -254,17 +390,23 @@ def _load_pins_file(path: Path) -> dict[str, BindingRecord]:
     return out
 
 
-def _load_bindings_dir(memory_dir: Path, subdir_name: str, sharing: SharingKind) -> tuple[dict[str, BindingRecord], dict[str, ProfileBindings]]:
+def _load_bindings_dir(
+    memory_dir: Path,
+    subdir_name: str,
+    sharing: SharingKind,
+) -> tuple[dict[str, BindingRecord], dict[str, ProfileBindings]]:
     bdir = memory_dir / subdir_name
+    if not bdir.exists():
+        return {}, {}
+    _assert_confined_no_symlink(memory_dir, bdir, label=f"{subdir_name} directory")
     if not bdir.is_dir():
         return {}, {}
-    pins = _load_pins_file(bdir / "_pins.toml")
+    pins = _load_pins_file(memory_dir, bdir / "_pins.toml")
     bindings: dict[str, ProfileBindings] = {}
     for bfile in sorted(bdir.glob("*.toml")):
         if bfile.name == "_pins.toml":
             continue
-        if bfile.is_symlink():
-            raise ValidationError(f"Symlink bindings file rejected: {bfile}")
+        _assert_confined_no_symlink(memory_dir, bfile, label="bindings file")
         data = load_toml_file(bfile)
         pid = str(data.get("profile") or bfile.stem).strip()
         pdig = str(data.get("profile_digest") or "").strip()
@@ -290,14 +432,15 @@ def load_store(
     include_local: bool = True,
     validate_cites: bool = False,
 ) -> LoadedStore:
-    """Load a single v4 store from `<repo_root>/.memory/`."""
+    """Load a single v4 store from `<repo_root>/.memory/` with strict symlink rejection (P0-4)."""
     root = Path(repo_root).expanduser().resolve()
     mem_dir = root / ".memory"
     if mem_dir.is_symlink():
         raise ValidationError(f"Refusing symlink .memory directory: {mem_dir}")
     manifest_path = mem_dir / "memory.toml"
-    if not manifest_path.is_file():
+    if not manifest_path.exists():
         raise SchemaError(f"Not a v4 memory store (missing {manifest_path})")
+    _assert_confined_no_symlink(mem_dir, manifest_path, label="memory.toml")
     data = load_toml_file(manifest_path)
     if data.get("schema") != 4:
         raise SchemaError(f"Unsupported store schema {data.get('schema')!r} in {manifest_path} (expected 4)")
@@ -310,7 +453,8 @@ def load_store(
 
     local_cfg: dict[str, Any] = {}
     local_cfg_path = mem_dir / "config.local.toml"
-    if include_local and local_cfg_path.is_file():
+    if include_local and local_cfg_path.exists():
+        _assert_confined_no_symlink(mem_dir, local_cfg_path, label="config.local.toml")
         local_cfg = load_toml_file(local_cfg_path)
         if "write_confirmation" in local_cfg:
             lwc = str(local_cfg["write_confirmation"]).strip()
@@ -325,7 +469,14 @@ def load_store(
     for imp_store, spec in sorted(raw_imports.items()):
         if not isinstance(spec, dict) or not spec.get("source"):
             raise SchemaError(f"Invalid import spec for {imp_store!r} in {manifest_path}")
-        scopes = tuple(str(s) for s in (spec.get("scopes") or ["**"]))
+        # Preserve explicit empty `scopes = []` as empty allowlist (P1-2!)
+        if "scopes" in spec:
+            raw_sc = spec["scopes"]
+            if not isinstance(raw_sc, list) or not all(isinstance(s, str) for s in raw_sc):
+                raise SchemaError(f"Import {imp_store!r} 'scopes' must be a list of strings")
+            scopes = tuple(raw_sc)
+        else:
+            scopes = ("**",)
         commit = str(spec["commit"]).strip() if spec.get("commit") else None
         imports.append(ImportSpec(store=str(imp_store), source=str(spec["source"]), scopes=scopes, commit=commit))
 
@@ -391,6 +542,7 @@ def resolve_import_source_root(
     imp: ImportSpec,
     *,
     local_remaps: dict[str, str] | None = None,
+    allow_ambient_remaps: bool = True,
     frozen: FrozenManifest | None = None,
 ) -> Path:
     """Resolve an import source path cleanly, failing closed on offline git sources or frozen violations."""
@@ -402,16 +554,15 @@ def resolve_import_source_root(
             raise FrozenPolicyError(f"Frozen manifest missing root for store {imp.store!r}")
         return Path(str(pinned)).resolve()
 
-    env_map = _parse_import_map_env()
-    if imp.store in env_map:
-        return env_map[imp.store]
-
-    if local_remaps and imp.store in local_remaps:
-        return Path(local_remaps[imp.store]).expanduser().resolve()
+    if allow_ambient_remaps:
+        env_map = _parse_import_map_env()
+        if imp.store in env_map:
+            return env_map[imp.store]
+        if local_remaps and imp.store in local_remaps:
+            return Path(local_remaps[imp.store]).expanduser().resolve()
 
     src = imp.source.strip()
     if src.startswith(("git+", "https://", "http://", "ssh://")):
-        # Offline fail-closed unless cached under MEM_GIT_CACHE_DIR (P1-8)
         cache_base = Path(os.environ.get("MEM_GIT_CACHE_DIR", str(Path.home() / ".local/state/mem/git-cache")))
         if not imp.commit:
             raise GraphError(f"Remote import {imp.store!r} ({src}) must pin an explicit commit/tag")
@@ -440,76 +591,115 @@ class LoadedStoreGraph:
     effective_entries: dict[str, Entry]
     effective_shared_pins: dict[str, BindingRecord]
     effective_local_pins: dict[str, BindingRecord]
-    import_closure_uris: dict[str, set[str]]  # upstream_store -> permitted URI slice
+    import_closure_uris: dict[str, set[str]]  # upstream_store -> permitted URI closure (including transitive!)
+    store_effective_shared: dict[str, dict[str, Entry]]  # store_id -> its own shared effective entries
 
 
 def load_store_graph(
     repo_root: Path | str,
     *,
     include_local: bool = True,
+    allow_ambient_remaps: bool = True,
     validate_cites: bool = False,
     frozen: FrozenManifest | None = None,
 ) -> LoadedStoreGraph:
-    """Load primary store plus its acyclic import DAG (shared-only from upstreams, P0-3)."""
+    """Load primary store plus its acyclic import DAG with strict hop-by-hop closure intersection (P1-2)."""
     eff_include_local = False if frozen is not None else include_local
+    eff_remaps = False if (frozen is not None or not allow_ambient_remaps) else True
     primary = load_store(repo_root, include_local=eff_include_local, validate_cites=validate_cites)
     if frozen is not None and primary.config.store not in frozen.allowed_stores:
         raise FrozenPolicyError(f"Store {primary.config.store!r} is not listed in frozen manifest")
 
     loaded: dict[str, LoadedStore] = {primary.config.store: primary}
-    local_remaps = primary.local_config.get("import_remaps") if isinstance(primary.local_config, dict) else None
+    declared_commits: dict[str, str | None] = {}
+    local_remaps = (
+        primary.local_config.get("import_remaps")
+        if (eff_remaps and isinstance(primary.local_config, dict))
+        else None
+    )
 
     queue: list[LoadedStore] = [primary]
     while queue:
         cur = queue.pop(0)
         for imp in cur.config.imports:
-            if imp.store in loaded:
-                continue
             up_root = resolve_import_source_root(
-                cur.root, imp, local_remaps=local_remaps, frozen=frozen
+                cur.root,
+                imp,
+                local_remaps=local_remaps,
+                allow_ambient_remaps=eff_remaps,
+                frozen=frozen,
             )
-            # Upstream imports are STRICTLY shared-only (P0-3)
+            if imp.store in loaded:
+                # Duplicate edges MUST agree on canonical source root & commit (P1-2!)
+                existing = loaded[imp.store]
+                if existing.root.resolve() != up_root.resolve():
+                    raise GraphError(
+                        f"Conflicting import sources for {imp.store!r}: {existing.root} vs {up_root}"
+                    )
+                prev_commit = declared_commits.get(imp.store)
+                if prev_commit and imp.commit and prev_commit != imp.commit:
+                    raise GraphError(
+                        f"Conflicting import commits for {imp.store!r}: {prev_commit} vs {imp.commit}"
+                    )
+                continue
             up_store = load_store(up_root, include_local=False, validate_cites=validate_cites)
             if up_store.config.store != imp.store:
                 raise GraphError(
                     f"Import declares store {imp.store!r}, but {up_root} defines store {up_store.config.store!r}"
                 )
             loaded[up_store.config.store] = up_store
+            declared_commits[imp.store] = imp.commit
             queue.append(up_store)
 
     topo = validate_import_dag({sid: st.config for sid, st in loaded.items()})
 
-    # Compute effective entries & permitted URI slices per upstream store
-    eff_entries: dict[str, Entry] = dict(primary.entries)
-    eff_shared_pins: dict[str, BindingRecord] = dict(primary.shared_pins)
-    eff_local_pins: dict[str, BindingRecord] = dict(primary.local_pins)
-    import_closure: dict[str, set[str]] = {}
+    # Bottom-up shared closure computation so every hop intersects strictly with `imp.scopes` (P1-2!)
+    store_eff_shared: dict[str, dict[str, Entry]] = {}
+    store_eff_pins: dict[str, dict[str, BindingRecord]] = {}
+    import_closure_by_store: dict[str, dict[str, set[str]]] = {}
 
-    def collect_upstream(owner: LoadedStore, allowed_filter: set[str] | None = None) -> None:
-        for imp in owner.config.imports:
-            up = loaded[imp.store]
-            sliced = filter_imported_entries(up.entries.values(), imp)
-            if allowed_filter is not None:
-                sliced = [e for e in sliced if e.uri in allowed_filter]
-            uris = import_closure.setdefault(imp.store, set())
+    for sid in topo:
+        st = loaded[sid]
+        own_shared = {u: e for u, e in st.entries.items() if e.sharing == "shared"}
+        eff_map: dict[str, Entry] = dict(own_shared)
+        # Inherited pins collected first, then overridden by st.shared_pins (including `unpinned` tombstones!)
+        eff_pins: dict[str, BindingRecord] = {}
+        closures: dict[str, set[str]] = {}
+        for imp in st.config.imports:
+            up_eff = store_eff_shared[imp.store]
+            sliced = [
+                e for e in up_eff.values()
+                if e.sharing == "shared" and matches_any_scope(e, imp.scopes, default_store=imp.store)
+            ]
+            cset = closures.setdefault(imp.store, set())
+            up_pins = store_eff_pins[imp.store]
             for e in sliced:
-                uris.add(e.uri)
-                eff_entries[e.uri] = e
-                if e.uri in up.shared_pins and e.uri not in eff_shared_pins:
-                    eff_shared_pins[e.uri] = up.shared_pins[e.uri]
-            # Recurse for transitive imports (intersected with upstream slice)
-            collect_upstream(up, allowed_filter=None)
+                cset.add(e.uri)
+                eff_map[e.uri] = e
+                if e.uri in up_pins and e.uri not in eff_pins:
+                    eff_pins[e.uri] = up_pins[e.uri]
+        # Primary store's own pins (including explicit `unpinned` mask) always win over inherited pins!
+        eff_pins.update(st.shared_pins)
+        store_eff_shared[sid] = eff_map
+        store_eff_pins[sid] = eff_pins
+        import_closure_by_store[sid] = closures
 
-    collect_upstream(primary)
+    p_id = primary.config.store
+    eff_entries: dict[str, Entry] = dict(store_eff_shared[p_id])
+    if eff_include_local:
+        for u, e in primary.entries.items():
+            if e.sharing == "local":
+                eff_entries[u] = e
 
     return LoadedStoreGraph(
         primary=primary,
         stores=loaded,
         topo_order=topo,
         effective_entries=eff_entries,
-        effective_shared_pins=eff_shared_pins,
-        effective_local_pins=eff_local_pins,
-        import_closure_uris=import_closure,
+        effective_shared_pins=store_eff_pins[p_id],
+        effective_local_pins=dict(primary.local_pins) if eff_include_local else {},
+        import_closure_uris=import_closure_by_store[p_id],
+        store_effective_shared=store_eff_shared,
     )
 
 

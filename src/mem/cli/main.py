@@ -1,4 +1,4 @@
-"""Unified `mem` CLI entry point for memory-framework v4."""
+"""Unified `mem` CLI entry point for memory-framework v4 (strict frozen boundaries & P0/P1 hardened)."""
 
 from __future__ import annotations
 
@@ -14,7 +14,12 @@ from mem import API_VERSION, __version__
 from mem.core.errors import FrozenPolicyError, MemError
 from mem.core.search import bm25_search
 from mem.drivers.agy import handle_agy_hook
-from mem.drivers.shared import execute_get, prepare_session_payload, render_profile_payload
+from mem.drivers.shared import (
+    execute_get,
+    prepare_session_payload,
+    render_profile_payload,
+    visible_entries_for_profile,
+)
 from mem.engine.migrate import migrate_v3_to_v4
 from mem.engine.promote import promote_entry
 from mem.engine.sync import publish_bindings
@@ -22,12 +27,12 @@ from mem.engine.validate import check_store
 from mem.store.io import atomic_write_json, atomic_write_text
 from mem.store.loader import (
     active_frozen_manifest,
+    compute_engine_digest,
     load_store_graph,
     load_workspace_manifest,
 )
 from mem.store.publish import (
     load_published_manifest,
-    manifest_entries,
     materialize_frozen_bundle,
 )
 
@@ -44,12 +49,14 @@ def _print_json(data: Any) -> None:
 def _cmd_prepare(args: argparse.Namespace) -> int:
     frozen = active_frozen_manifest(args.frozen_manifest)
     ws = None if (frozen is not None and not args.workspace) else _default_workspace(args.workspace)
+    owner_pid = args.owner_pid if args.owner_pid is not None else os.getppid()
     res = prepare_session_payload(
         repo_root=ws,
         profile=args.profile,
         mode=args.mode,
         client=args.client,
         session_id=args.session_id,
+        owner_pid=owner_pid,
         frozen=frozen,
     )
     if args.json:
@@ -114,7 +121,8 @@ def _cmd_find(args: argparse.Namespace) -> int:
         shared_only=(frozen is not None),
         frozen=frozen,
     )
-    entries = manifest_entries(manifest)
+    # Fail-closed visibility filter: never leaks omitted entries under frozen manifest (P0-3!)
+    entries = visible_entries_for_profile(manifest, profile=args.profile, frozen=frozen)
     hits = bm25_search(entries, " ".join(args.query), limit=args.limit)
     out = {
         "api_version": API_VERSION,
@@ -142,13 +150,15 @@ def _cmd_find(args: argparse.Namespace) -> int:
 
 def _cmd_check(args: argparse.Namespace) -> int:
     frozen = active_frozen_manifest(args.frozen_manifest)
+    if frozen is not None:
+        raise FrozenPolicyError("`mem check` requires live store access and is forbidden under --frozen-manifest")
     ws = _default_workspace(args.workspace)
     rep = check_store(
         ws,
         include_local=not args.shared_only,
         validate_cites=not args.no_cites,
         require_fresh=args.require_fresh,
-        frozen=frozen,
+        frozen=None,
     )
     if args.json:
         _print_json(rep)
@@ -173,6 +183,7 @@ def _cmd_publish(args: argparse.Namespace) -> int:
         ws,
         profile=args.profile,
         bind_args=args.bind or [],
+        unpin_args=args.unpin or [],
         submission_path=args.submission,
         validate_cites=not args.no_cites,
         frozen=frozen,
@@ -209,7 +220,7 @@ def _cmd_profiles(args: argparse.Namespace) -> int:
         )
     out = {
         "api_version": API_VERSION,
-        "workspace": str(ws) if ws else str(frozen.snapshot_dir.parent),
+        "workspace": str(ws) if ws else str(Path.cwd().resolve()),
         "store": manifest["store"],
         "profiles": items,
     }
@@ -223,12 +234,31 @@ def _cmd_profiles(args: argparse.Namespace) -> int:
 
 def _cmd_export(args: argparse.Namespace) -> int:
     frozen = active_frozen_manifest(args.frozen_manifest)
+    if frozen is not None:
+        # Under frozen manifest, serve STRICTLY from verified frozen snapshot (never reopen live repos! P0-3)
+        manifest = load_published_manifest(frozen=frozen)
+        entries = [
+            e.to_export_dict()
+            for e in visible_entries_for_profile(manifest, profile=args.profile, frozen=frozen)
+        ]
+        payload = {
+            "api_version": API_VERSION,
+            "store": manifest["store"],
+            "stores": manifest.get("stores") or [manifest["store"]],
+            "snapshot_sha": frozen.snapshot_sha,
+            "profile": args.profile or frozen.profile,
+            "count": len(entries),
+            "entries": entries,
+        }
+        _print_json(payload)
+        return 0
+
     ws = _default_workspace(args.workspace)
     graph = load_store_graph(
         ws,
-        include_local=bool(args.include_local and frozen is None),
+        include_local=bool(args.include_local),
         validate_cites=False,
-        frozen=frozen,
+        frozen=None,
     )
     entries = [e.to_export_dict() for e in sorted(graph.effective_entries.values(), key=lambda x: x.uri)]
     payload = {
@@ -292,18 +322,20 @@ def _cmd_freeze(args: argparse.Namespace) -> int:
         profile=args.profile,
         validate_cites=not args.no_cites,
     )
-    graph = load_store_graph(ws, include_local=False, validate_cites=not args.no_cites)
+    graph = load_store_graph(
+        ws,
+        include_local=False,
+        allow_ambient_remaps=False,
+        validate_cites=not args.no_cites,
+    )
     allowed_stores = {
         sid: {"root": str(st.root), "store": sid}
         for sid, st in sorted(graph.stores.items())
     }
-    allowed_profiles = sorted({args.profile, "none", "all-lazy"})
-    engine_files = sorted(Path(__file__).resolve().parents[1].rglob("*.py"))
-    eh = hashlib.sha256()
-    for ef in engine_files:
-        eh.update(ef.name.encode("utf-8"))
-        eh.update(ef.read_bytes())
-    manifest = {
+    # Authorize ONLY the selected profile + `none` (never auto-authorize `all-lazy`! P0-3)
+    allowed_profiles = sorted({args.profile, "none"})
+    engine_digest = compute_engine_digest()
+    manifest: dict[str, Any] = {
         "schema": 4,
         "profile": args.profile,
         "snapshot_sha": snap_sha,
@@ -314,7 +346,7 @@ def _cmd_freeze(args: argparse.Namespace) -> int:
         "allow_imports_override": False,
         "allow_remote_fetch": False,
         "allow_local_overlay": False,
-        "engine_digest": eh.hexdigest(),
+        "engine_digest": engine_digest,
     }
     manifest["manifest_sha256"] = hashlib.sha256(
         json.dumps(manifest, sort_keys=True).encode("utf-8")
@@ -326,13 +358,16 @@ def _cmd_freeze(args: argparse.Namespace) -> int:
         "frozen_manifest": str(manifest_path),
         "snapshot_sha": snap_sha,
         "snapshot_dir": str(snap_dir),
-        "engine_digest": manifest["engine_digest"],
+        "engine_digest": engine_digest,
     }
     _print_json(res)
     return 0
 
 
 def _cmd_workspace_status(args: argparse.Namespace) -> int:
+    frozen = active_frozen_manifest(args.frozen_manifest)
+    if frozen is not None:
+        raise FrozenPolicyError("`mem workspace status` is forbidden under --frozen-manifest")
     root = _default_workspace(args.workspace)
     wdata = load_workspace_manifest(root)
     members_report: list[dict[str, Any]] = []
@@ -380,6 +415,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_prep.add_argument("--mode", default="mainline", choices=["mainline", "readonly"])
     p_prep.add_argument("--client", default="codex", choices=["codex", "claude", "agy"])
     p_prep.add_argument("--session-id", default=None)
+    p_prep.add_argument("--owner-pid", type=int, default=None)
     p_prep.add_argument("--json", action="store_true")
     p_prep.set_defaults(func=_cmd_prepare)
 
@@ -407,6 +443,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_find = sub.add_parser("find", help="BM25 search across entries in active snapshot")
     p_find.add_argument("query", nargs="+")
     p_find.add_argument("--workspace", default=None)
+    p_find.add_argument("--profile", default=None)
     p_find.add_argument("--snapshot", default=None)
     p_find.add_argument("--limit", type=int, default=8)
     p_find.add_argument("--json", action="store_true")
@@ -423,7 +460,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_pub = sub.add_parser("publish", help="Submit author bindings (Option A strict digest) and publish snapshot")
     p_pub.add_argument("--workspace", default=None)
     p_pub.add_argument("--profile", default=None)
-    p_pub.add_argument("--bind", action="append", default=[], help="<uri_or_key>=<pin|preload|on-demand|omit>")
+    p_pub.add_argument("--bind", action="append", default=[], help="<uri_or_key>=<pin|preload|on-demand|omit|unpinned>")
+    p_pub.add_argument("--unpin", action="append", default=[], help="Explicitly mask/unpin <uri_or_key>")
     p_pub.add_argument("--submission", default=None, help="JSON file with {profile, bindings}")
     p_pub.add_argument("--no-cites", action="store_true")
     p_pub.add_argument("--json", action="store_true")
@@ -436,6 +474,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_exp = sub.add_parser("export", help="Structured JSON export for archdb and tooling")
     p_exp.add_argument("--workspace", default=None)
+    p_exp.add_argument("--profile", default=None)
     p_exp.add_argument("--include-local", action="store_true")
     p_exp.set_defaults(func=_cmd_export)
 
@@ -460,7 +499,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_pro.add_argument("--remove-source", action="store_true")
     p_pro.set_defaults(func=_cmd_promote)
 
-    p_frz = sub.add_parser("freeze", help="Materialize grader-owned frozen_manifest.json + snapshot bundle")
+    p_frz = sub.add_parser("freeze", help="Materialize grader-owned frozen_manifest.json + minimal snapshot bundle")
     p_frz.add_argument("--workspace", default=None)
     p_frz.add_argument("--profile", required=True)
     p_frz.add_argument("--output-dir", required=True)

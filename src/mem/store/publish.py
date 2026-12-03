@@ -1,4 +1,4 @@
-"""Content-addressed immutable published snapshots & GC-safe checkout pointers (P1-4)."""
+"""Content-addressed immutable published snapshots, flock-safe GC, and minimal frozen bundles (P0-2/P0-3/P0-4/P1-1)."""
 
 from __future__ import annotations
 
@@ -13,10 +13,8 @@ from typing import Any
 
 from mem.core.errors import FrozenPolicyError, PublishError
 from mem.core.model import (
-    BindingRecord,
     Entry,
     Profile,
-    ProfileBindings,
     ResolvedView,
     canonical_json,
 )
@@ -24,7 +22,7 @@ from mem.core.resolver import builtin_profile, resolve_profile_view
 
 from .io import atomic_write_json, atomic_write_text
 from .loader import FrozenManifest, LoadedStoreGraph, load_store_graph
-from .runtime import active_pinned_snapshots, checkout_dir, snapshots_dir
+from .runtime import active_pinned_snapshots, checkout_dir, snapshots_dir, state_lock
 
 RETIRED_SNAPSHOTS_KEEP = 8
 
@@ -82,7 +80,12 @@ def _serialize_view(view: ResolvedView) -> dict[str, Any]:
     }
 
 
-def _build_snapshot_payload(graph: LoadedStoreGraph, *, include_local: bool) -> dict[str, Any]:
+def _build_snapshot_payload(
+    graph: LoadedStoreGraph,
+    *,
+    include_local: bool,
+    only_profile: str | None = None,
+) -> dict[str, Any]:
     primary = graph.primary
     entries_list = [
         e for e in sorted(graph.effective_entries.values(), key=lambda x: x.uri)
@@ -96,6 +99,8 @@ def _build_snapshot_payload(graph: LoadedStoreGraph, *, include_local: bool) -> 
         **primary.profiles,
     }
     for pid, prof in sorted(all_profiles.items()):
+        if only_profile is not None and pid not in (only_profile, "none"):
+            continue
         view = resolve_profile_view(
             store=primary.config.store,
             profile=prof,
@@ -108,12 +113,15 @@ def _build_snapshot_payload(graph: LoadedStoreGraph, *, include_local: bool) -> 
         )
         profiles_payload[pid] = _serialize_view(view)
 
-    # Also pre-compute cross-store passthrough profiles (<upstream>:<profile>) intersected with import closure (P1-8)
+    # Cross-store passthrough profiles (<upstream>:<profile>) using upstream's full effective shared entries
+    # strictly intersected with caller's import closure (P1-2 & P1-8)
     for up_store_id, allowed_uris in sorted(graph.import_closure_uris.items()):
         up_store = graph.stores[up_store_id]
-        up_entries = [e for e in up_store.entries.values() if e.sharing == "shared"]
+        up_entries = list(graph.store_effective_shared.get(up_store_id, {}).values())
         for up_pid, up_prof in sorted(up_store.profiles.items()):
             qual_id = f"{up_store_id}:{up_pid}"
+            if only_profile is not None and qual_id != only_profile:
+                continue
             view = resolve_profile_view(
                 store=primary.config.store,
                 profile=up_prof,
@@ -126,6 +134,21 @@ def _build_snapshot_payload(graph: LoadedStoreGraph, *, include_local: bool) -> 
                 caller_allowed_uris=allowed_uris,
             )
             profiles_payload[qual_id] = _serialize_view(view)
+
+    # For minimal frozen bundles (P0-3): materialize ONLY entries visible (non-omitted) in `only_profile`!
+    if only_profile is not None:
+        if only_profile not in profiles_payload:
+            raise PublishError(f"Profile {only_profile!r} not found in store {primary.config.store!r}")
+        vis_uris = {
+            item["uri"]
+            for item in profiles_payload[only_profile]["entries"]
+            if item["binding"] != "omit"
+        }
+        entries_list = [e for e in entries_list if e.uri in vis_uris]
+        # Strip omitted entries from the frozen profile entry list too
+        profiles_payload[only_profile]["entries"] = [
+            item for item in profiles_payload[only_profile]["entries"] if item["binding"] != "omit"
+        ]
 
     return {
         "schema": 4,
@@ -165,7 +188,6 @@ def _materialize_snapshot(
         try:
             os.replace(tmp_dir, snap_dir)
         except OSError:
-            # Another concurrent publisher materialized the identical content-addressed snapshot!
             shutil.rmtree(tmp_dir, ignore_errors=True)
             if not (snap_dir / "manifest.json").is_file():
                 raise
@@ -175,7 +197,7 @@ def _materialize_snapshot(
     return snap_sha, snap_dir
 
 
-def _collect_referenced_snapshots(base: Path | None = None) -> set[str]:
+def _collect_referenced_snapshots_unlocked(base: Path | None = None) -> set[str]:
     refs = set(active_pinned_snapshots(base))
     cbase = (base or snapshots_dir().parent) / "checkouts"
     if cbase.is_dir():
@@ -191,11 +213,16 @@ def _collect_referenced_snapshots(base: Path | None = None) -> set[str]:
 
 
 def prune_retired_snapshots(*, base: Path | None = None, keep: int = RETIRED_SNAPSHOTS_KEEP) -> int:
-    """Delete unreferenced snapshots while strictly protecting all checkout pointers & live session pins."""
+    """Delete unreferenced snapshots under shared GC lock (P1-1)."""
+    with state_lock("gc_snapshots", base=base):
+        return _prune_retired_snapshots_unlocked(base=base, keep=keep)
+
+
+def _prune_retired_snapshots_unlocked(*, base: Path | None = None, keep: int = RETIRED_SNAPSHOTS_KEEP) -> int:
     sdir = snapshots_dir(base)
     if not sdir.is_dir():
         return 0
-    protected = _collect_referenced_snapshots(base)
+    protected = _collect_referenced_snapshots_unlocked(base)
     candidates: list[tuple[float, Path]] = []
     for child in sdir.iterdir():
         if not child.is_dir() or child.name.startswith("."):
@@ -222,35 +249,55 @@ def publish_store_snapshots(
     validate_cites: bool = True,
     frozen: FrozenManifest | None = None,
 ) -> dict[str, Any]:
-    """Build and atomically publish immutable content-addressed snapshots (full + shared-only)."""
+    """Build and atomically publish immutable content-addressed snapshots.
+
+    P0-4: `shared_graph` is loaded INDEPENDENTLY with `include_local=False, allow_ambient_remaps=False`
+    so `current-shared` NEVER inherits host-local config or import remaps!
+    P1-1: Pointer swap + GC run under `gc_snapshots` flock so no concurrent pin can race with deletion.
+    """
     if frozen is not None:
         raise FrozenPolicyError("Cannot publish snapshots under --frozen-manifest")
     root = Path(repo_root).expanduser().resolve()
-    graph = load_store_graph(root, include_local=True, validate_cites=validate_cites)
+
+    # Load shared-only graph independently without local config or ambient remaps (P0-4!)
+    shared_graph = load_store_graph(
+        root,
+        include_local=False,
+        allow_ambient_remaps=False,
+        validate_cites=validate_cites,
+    )
+    full_graph = load_store_graph(
+        root,
+        include_local=True,
+        allow_ambient_remaps=True,
+        validate_cites=validate_cites,
+    )
 
     sdir = snapshots_dir(state_base)
     cdir = checkout_dir(root, state_base)
     cdir.mkdir(parents=True, exist_ok=True)
 
-    shared_payload = _build_snapshot_payload(graph, include_local=False)
-    shared_sha, _ = _materialize_snapshot(shared_payload, dest_parent=sdir)
+    shared_payload = _build_snapshot_payload(shared_graph, include_local=False)
+    full_payload = _build_snapshot_payload(full_graph, include_local=True)
 
-    full_payload = _build_snapshot_payload(graph, include_local=True)
-    full_sha, _ = _materialize_snapshot(full_payload, dest_parent=sdir)
+    with state_lock("gc_snapshots", base=state_base):
+        shared_sha, _ = _materialize_snapshot(shared_payload, dest_parent=sdir)
+        full_sha, _ = _materialize_snapshot(full_payload, dest_parent=sdir)
 
-    _atomic_symlink(f"../../snapshots/{shared_sha}", cdir / "current-shared")
-    _atomic_symlink(f"../../snapshots/{full_sha}", cdir / "current")
+        _atomic_symlink(f"../../snapshots/{shared_sha}", cdir / "current-shared")
+        _atomic_symlink(f"../../snapshots/{full_sha}", cdir / "current")
 
-    pdir = cdir / "profiles"
-    pdir.mkdir(parents=True, exist_ok=True)
-    for pid, pinfo in full_payload["profiles"].items():
-        if not pinfo["stale_entries"]:
-            safe_pid = pid.replace(":", "__")
-            _atomic_symlink(f"../../../snapshots/{full_sha}", pdir / safe_pid)
+        pdir = cdir / "profiles"
+        pdir.mkdir(parents=True, exist_ok=True)
+        for pid, pinfo in full_payload["profiles"].items():
+            if not pinfo["stale_entries"]:
+                safe_pid = pid.replace(":", "__")
+                _atomic_symlink(f"../../../snapshots/{full_sha}", pdir / safe_pid)
 
-    prune_retired_snapshots(base=state_base)
+        _prune_retired_snapshots_unlocked(base=state_base)
+
     return {
-        "store": graph.primary.config.store,
+        "store": full_graph.primary.config.store,
         "repo_root": str(root),
         "full_snapshot_sha": full_sha,
         "shared_snapshot_sha": shared_sha,
@@ -272,11 +319,16 @@ def materialize_frozen_bundle(
     profile: str,
     validate_cites: bool = True,
 ) -> tuple[str, Path]:
-    """Materialize a self-contained shared-only snapshot bundle inside `bundle_dir` for Arena (P0-1/P0-2)."""
+    """Materialize a minimal shared-only snapshot bundle for ONLY `profile` (P0-1/P0-2/P0-3/P0-4)."""
     root = Path(repo_root).expanduser().resolve()
     bdir = Path(bundle_dir).expanduser().resolve()
-    graph = load_store_graph(root, include_local=False, validate_cites=validate_cites)
-    payload = _build_snapshot_payload(graph, include_local=False)
+    graph = load_store_graph(
+        root,
+        include_local=False,
+        allow_ambient_remaps=False,
+        validate_cites=validate_cites,
+    )
+    payload = _build_snapshot_payload(graph, include_local=False, only_profile=profile)
     if profile not in payload["profiles"]:
         raise PublishError(f"Profile {profile!r} not found in store {graph.primary.config.store!r}")
     if payload["profiles"][profile]["stale_entries"]:
@@ -298,10 +350,9 @@ def load_published_manifest(
 ) -> dict[str, Any]:
     """Load an immutable snapshot manifest (zero writes to `.memory/`)."""
     if frozen is not None:
-        mpath = frozen.snapshot_dir / "manifest.json"
-        if not mpath.is_file():
-            raise FrozenPolicyError(f"Frozen manifest snapshot missing manifest.json: {mpath}")
-        return json.loads(mpath.read_text(encoding="utf-8"))
+        if frozen.verified_snapshot_manifest is None:
+            raise FrozenPolicyError("Frozen manifest missing verified inner snapshot payload")
+        return frozen.verified_snapshot_manifest
 
     if snapshot_dir is not None:
         mpath = snapshot_dir / "manifest.json"
@@ -324,7 +375,6 @@ def load_published_manifest(
         if mpath.is_file():
             return json.loads(mpath.read_text(encoding="utf-8"))
 
-    # Auto-publish on cold XDG state (0 bytes written inside `.memory/`)
     pub = publish_store_snapshots(root, state_base=state_base, validate_cites=False)
     sha = pub["shared_snapshot_sha"] if shared_only else pub["full_snapshot_sha"]
     return load_published_manifest(snapshot_sha=sha, state_base=state_base)

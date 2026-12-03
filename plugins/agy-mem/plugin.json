@@ -1,10 +1,11 @@
 {
   "name": "mem-v4",
+  "displayName": "Memory Framework v4",
+  "description": "Injects profile-bound v4 workspace memory when MEM_AGY_HOOKS=1. Completely inert when MEM_AGY_HOOKS is unset (coexists with v3).",
   "version": "4.0.0",
-  "description": "memory-framework v4 native agy hooks (coexists cleanly with v3 via MEM_AGY_HOOKS=1)",
-  "hooks": {
-    "PreInvocation": [{"command": "bash plugins/agy-mem/hook.sh PreInvocation"}],
-    "PreToolUse": [{"command": "bash plugins/agy-mem/hook.sh PreToolUse"}],
-    "PostToolUse": [{"command": "bash plugins/agy-mem/hook.sh PostToolUse"}]
-  }
+  "keywords": [
+    "memory",
+    "hooks",
+    "v4"
+  ]
 }
