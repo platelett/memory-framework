@@ -431,6 +431,8 @@ def _load_bindings_dir(
         _assert_confined_no_symlink(memory_dir, bfile, label="bindings file")
         data = load_toml_file(bfile)
         pid = str(data.get("profile") or bfile.stem).strip()
+        if pid != bfile.stem or not PROFILE_ID_RE.match(pid):
+            raise SchemaError(f"Bindings profile {pid!r} must match filename {bfile.stem!r}: {bfile}")
         pdig = str(data.get("profile_digest") or "").strip()
         raw_entries = data.get("entries") or {}
         if not isinstance(raw_entries, dict):
@@ -597,14 +599,14 @@ def resolve_import_source_root(
             raise GraphError(
                 f"Offline fail-closed: remote import {imp.store!r}@{imp.commit} not materialized in cache {cached}"
             )
-        # Verify cached checkout is a clean git checkout at exact pinned commit (P0-4!)
+        # Verify cached checkout is a clean git checkout at exact pinned commit (including --ignored! P0-4)
         import subprocess
         r_head = subprocess.run(["git", "-C", str(cached), "rev-parse", "HEAD"], capture_output=True, text=True, check=False)
-        r_stat = subprocess.run(["git", "-C", str(cached), "status", "--porcelain"], capture_output=True, text=True, check=False)
+        r_stat = subprocess.run(["git", "-C", str(cached), "status", "--porcelain", "--ignored"], capture_output=True, text=True, check=False)
         if r_head.returncode != 0 or not r_head.stdout.strip().startswith(imp.commit):
             raise GraphError(f"Cached remote import {cached} HEAD does not match pinned commit {imp.commit!r}")
         if r_stat.returncode != 0 or r_stat.stdout.strip():
-            raise GraphError(f"Cached remote import {cached} working tree is dirty")
+            raise GraphError(f"Cached remote import {cached} working tree has untracked/ignored/dirty files")
         return cached.resolve()
 
     cand = Path(src)

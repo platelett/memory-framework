@@ -107,6 +107,8 @@ def render_profile_payload(
     frozen: FrozenManifest | None = None,
     require_fresh: bool = True,
     injection_id: str | None = None,
+    conversation_id: str | None = None,
+    generation_id: str | None = None,
 ) -> dict[str, Any]:
     """Render a profile from an immutable published snapshot or verified frozen manifest (0 writes to `.memory/`)."""
     if frozen is not None and profile not in frozen.allowed_profiles:
@@ -129,12 +131,17 @@ def render_profile_payload(
             f"author must run `mem publish --profile {profile}` first: {stale_uris[:5]}"
         )
 
+    ctx_flags = ""
+    if conversation_id:
+        ctx_flags += f" --conversation-id {conversation_id}"
+    if generation_id:
+        ctx_flags += f" --generation-id {generation_id}"
     get_prefix = (
-        f"mem --frozen-manifest {frozen.path} get"
+        f"mem --frozen-manifest {frozen.path} get{ctx_flags}"
         if frozen is not None
-        else f"mem get --workspace {Path(repo_root).resolve()} --snapshot {snap_sha}"
+        else f"mem get --workspace {Path(repo_root).resolve()} --snapshot {snap_sha}{ctx_flags}"
         if repo_root is not None
-        else f"mem get --snapshot {snap_sha}"
+        else f"mem get --snapshot {snap_sha}{ctx_flags}"
     )
     md = render_view_markdown(
         view,

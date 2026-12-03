@@ -11,7 +11,7 @@ from typing import Any
 
 from mem.core.errors import FrozenPolicyError
 from mem.store.loader import active_frozen_manifest
-from mem.store.runtime import pin_session_snapshot, record_get_receipt, state_lock, state_root
+from mem.store.runtime import pin_session_snapshot, record_get_receipt, refresh_session_pin, state_lock, state_root
 
 from .shared import (
     build_reloaded_entries_section,
@@ -262,23 +262,33 @@ def handle_agy_hook(
             compacted = bool(expected_inj and (seen_inj != expected_inj or checkpoints > prev_checkpoints))
 
             if expected_inj and not compacted and seen_prof == profile:
+                # Renew live session heartbeat on every turn so remote NFS pins never silently expire (P1-1!)
+                if frozen is None and workspace:
+                    refresh_session_pin(f"agy-{conv_id}", base=state_base)
                 return {}
 
             snap_sha = cstate.get("snapshot_sha") or (e.get("MEM_SNAPSHOT") or None)
             inj_id = hashlib.sha256(
                 f"{conv_id}\0{profile}\0{snap_sha or 'new'}\0{checkpoints}".encode("utf-8")
             ).hexdigest()[:12]
+            existing_gen = str(cstate.get("generation_id") or "")
             if frozen is None and workspace:
                 with state_lock("gc_snapshots", base=state_base):
+                    probe_snap = snap_sha or render_profile_payload(
+                        repo_root=workspace, profile=profile, shared_only=False, state_base=state_base, require_fresh=True
+                    )["snapshot_sha"]
+                    gen_id = existing_gen or hashlib.sha256(f"{conv_id}\0{probe_snap}\0{profile}".encode("utf-8")).hexdigest()[:12]
                     rendered = render_profile_payload(
                         repo_root=workspace,
                         profile=profile,
-                        snapshot_sha=snap_sha,
+                        snapshot_sha=probe_snap,
                         shared_only=False,
                         state_base=state_base,
                         frozen=None,
                         require_fresh=True,
                         injection_id=inj_id,
+                        conversation_id=conv_id,
+                        generation_id=gen_id,
                     )
                     eff_snap = rendered["snapshot_sha"]
                     owner_pid = int(e.get("MEM_OWNER_PID") or os.getppid())
@@ -291,6 +301,8 @@ def handle_agy_hook(
                         base=state_base,
                     )
             else:
+                probe_snap = snap_sha or (frozen.snapshot_sha if frozen is not None else "frozen")
+                gen_id = existing_gen or hashlib.sha256(f"{conv_id}\0{probe_snap}\0{profile}".encode("utf-8")).hexdigest()[:12]
                 rendered = render_profile_payload(
                     repo_root=workspace,
                     profile=profile,
@@ -300,12 +312,10 @@ def handle_agy_hook(
                     frozen=frozen,
                     require_fresh=True,
                     injection_id=inj_id,
+                    conversation_id=conv_id,
+                    generation_id=gen_id,
                 )
                 eff_snap = rendered["snapshot_sha"]
-            gen_id = str(
-                cstate.get("generation_id")
-                or hashlib.sha256(f"{conv_id}\0{eff_snap}\0{profile}".encode("utf-8")).hexdigest()[:12]
-            )
 
             reloaded = ""
             if compacted:
