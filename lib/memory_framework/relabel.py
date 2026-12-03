@@ -21,6 +21,7 @@ from .annotations import (
 from .errors import PublicationError, ValidationError
 from .models import MemoryRecord, TaskType
 from .parsing import load_records, load_task_types
+from .published import publish_workspace_snapshot_unlocked
 from .workspace import Workspace, atomic_write_json, atomic_write_text, json_digest
 
 
@@ -355,6 +356,7 @@ def apply_relabel(workspace: Workspace, proposal_path: Path | str) -> dict[str, 
         updated = _apply_proposal(proposal, records, tasks, matrix)
         validate_matrix_schema(updated, str(matrix_path))
         write_matrix(matrix_path, updated)
+        publish_workspace_snapshot_unlocked(workspace)
     return {
         "proposal_id": proposal["proposal_id"],
         "sharing": sharing,

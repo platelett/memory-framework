@@ -9,6 +9,7 @@ from pathlib import Path
 from .annotations import read_matrix, validate_matrix_schema, write_matrix, task_annotation_hash
 from .errors import PublicationError
 from .parsing import load_records, load_task_types
+from .published import publish_workspace_snapshot_unlocked
 from .validation import validate_workspace
 from .workspace import Workspace, atomic_write_json
 
@@ -105,6 +106,7 @@ def migrate_record_ids(workspace: Workspace, plan_path: Path | str) -> dict[str,
         temporary.write_text(json.dumps(aliases, sort_keys=True, indent=2) + "\n", encoding="utf-8")
         temporary.replace(alias_path)
         atomic_write_json(version_path, versions)
+        publish_workspace_snapshot_unlocked(workspace)
     report = validate_workspace(workspace, require_complete=False)
     return {"renamed_records": len(mapping), "updated_records": len(before), "retained_task_cells": sum(len(row["records"]) for matrix in updated.values() for row in matrix["tasks"].values()), "remaining_coverage_issues": report["coverage_issues"]}
 
@@ -148,4 +150,6 @@ def bind_approved_task_versions(workspace: Workspace, task_id: str, *, include_l
             if changed:
                 validate_matrix_schema(matrix, str(workspace.matrix_path(sharing)))
                 write_matrix(workspace.matrix_path(sharing), matrix)
+        if count:
+            publish_workspace_snapshot_unlocked(workspace)
     return count

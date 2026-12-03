@@ -15,6 +15,7 @@ from .annotations import (
 )
 from .errors import PublicationError
 from .parsing import load_records, load_task_types
+from .published import publish_workspace_snapshot_unlocked
 from .tasking import resolve_task
 from .validation import validate_workspace
 from .workspace import Workspace
@@ -165,6 +166,7 @@ def submit_incremental_update(
             validate_matrix_schema(updated[sharing], str(workspace.matrix_path(sharing)))
         for sharing in sorted(modified_sharings):
             write_matrix(workspace.matrix_path(sharing), updated[sharing])
+        publish_workspace_snapshot_unlocked(workspace)
 
     report = validate_workspace(workspace, require_complete=False)
     return {

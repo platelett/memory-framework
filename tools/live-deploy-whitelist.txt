@@ -32,6 +32,7 @@ lib/memory_framework/leases.py
 lib/memory_framework/migrations.py
 lib/memory_framework/parsing.py
 lib/memory_framework/preflight.py
+lib/memory_framework/published.py
 lib/memory_framework/relabel.py
 lib/memory_framework/rendering.py
 lib/memory_framework/snapshot.py

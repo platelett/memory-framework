@@ -979,7 +979,7 @@ Both `all-eager` and `all-lazy` copy all included record sources; their entry
 documents differ in loading format. The optional tools directory is
 independent of that distinction.
 
-### 10.1 Mutation boundary
+### 10.1 Mutation boundary and published read snapshots
 
 Agents edit confirmed Markdown record prose directly. Record creation and edits
 remain subject to normal schema and ID validation; the framework adds no
@@ -989,6 +989,29 @@ Annotation mutation is different: agents edit one unapplied proposal and a
 minimal transaction script validates, merges, and atomically applies it.
 Direct edits to `annotations/matrix*.json` are forbidden. This keeps model work
 efficient without adding a workflow harness around the model.
+
+Because prose edits land in `records/` before the subsequent `update submit` or
+`relabel apply` turn updates `annotations/matrix*.json`, the working tree is
+intentionally mid-edit between those two steps. To isolate concurrent readers
+without forcing staging directories or Git commits before edits take effect,
+every authoritative publication point (`update submit`, `relabel apply`,
+`records migrate`, and clean mutable preflight/render) materializes an
+immutable `0400`-mode snapshot generation under `.memory/state/published/generations/<id>/`
+and atomically flips `state/published/current` plus per-task pins under
+`state/published/tasks/<task>` (retaining the two newest unpinned generations as
+a lock-free grace window).
+
+Readers follow a clean working-tree-first, published-fallback rule:
+- Authoring and validation commands (`validate`, `relabel`, `update submit`,
+  mutable launch preflight, and portable snapshot export) always inspect the
+  live working tree so unannotated edits are detected and published.
+- Live session consumers (`agy` lifecycle hooks, `MEMORY_MODE=readonly`
+  launches, and `scripts/load.py`) read the working tree immediately when its
+  hashes are consistent (so `git pull` updates take effect without staleness),
+  and transparently fall back to `state/published/current` or the last complete
+  `state/published/tasks/<task>` pin whenever the working tree is mid-edit or
+  awaiting another task's relabel (`lib/memory_framework/published.py`,
+  `tests/test_published_snapshots.py`).
 
 ### 10.2 Behavioral acceptance
 
@@ -1011,6 +1034,7 @@ workspace/.memory/
   tools/                          # record-owned assets
   generated/
   state/
+    published/                    # immutable RCU read snapshots (current + tasks/*)
   clients/                        # runtime profiles only
   framework/                      # complete, single maintained framework
     framework.json

@@ -42,7 +42,7 @@ for _entry in (str(FRAMEWORK_ROOT / "clients"), str(FRAMEWORK_ROOT / "lib")):
 
 from memory_framework.errors import MemoryFrameworkError, ValidationError  # noqa: E402
 from memory_framework.modes import active_session_mode  # noqa: E402
-from memory_framework.parsing import load_task_types  # noqa: E402
+from memory_framework.published import load_task_types_with_published_fallback  # noqa: E402
 from memory_framework.rendering import render_auto_view, render_task_view  # noqa: E402
 from memory_framework.tasking import BUILT_IN_TASKS  # noqa: E402
 from memory_framework.workspace import (  # noqa: E402
@@ -76,8 +76,13 @@ _LOADED_RECORD_RE = re.compile(
     re.MULTILINE,
 )
 _MESSAGE_RE = re.compile(r"\[Message\][^\n]*?\bsender=(\S+)[^\n]*?\bcontent=", re.DOTALL)
+_HOOK_ORIGIN_RE = r"The following system message was injected by a PreInvocation hook:\s*"
+_SYSTEM_ENVELOPE_RE = (
+    r"(?:The following is a <SYSTEM_MESSAGE> not actually sent by the user\.[^\r\n]*\s*)?"
+    r"<SYSTEM_MESSAGE>\s*"
+)
 _INJECTION_RE = re.compile(
-    r"(?:The following system message was injected by a PreInvocation hook:\s*)?"
+    rf"(?:{_SYSTEM_ENVELOPE_RE}{_HOOK_ORIGIN_RE}|(?:{_HOOK_ORIGIN_RE})?)"
     r"# Workspace memory - task `[^`\n]+` \(injection ([0-9a-f]{12})\)(?:\r?\n|$)"
 )
 MAX_DELIVERY_ATTEMPTS = 3
@@ -125,6 +130,7 @@ class Transcript:
     def __init__(self) -> None:
         self.offset = 0
         self.checkpoint = -1
+        self.checkpoint_offset: int | None = None
         self.model_steps = 0
         self.sender: str | None = None
         self.first_message: str | None = None
@@ -189,7 +195,9 @@ class Transcript:
             kind = step.get("type")
             index = step.get("step_index")
             if kind == "CHECKPOINT" and isinstance(index, int):
-                self.checkpoint = max(self.checkpoint, index)
+                if index >= self.checkpoint:
+                    self.checkpoint = index
+                    self.checkpoint_offset = position
             elif kind == "PLANNER_RESPONSE":
                 self.model_steps += 1
             elif kind == "SYSTEM_MESSAGE":
@@ -304,7 +312,7 @@ class Runtime:
 
     def tasks(self) -> dict[str, object]:
         tasks: dict[str, object] = dict(BUILT_IN_TASKS)
-        tasks.update(load_task_types(self.workspace.tasks_dir))
+        tasks.update(load_task_types_with_published_fallback(self.workspace))
         return tasks
 
     def task_menu(self, own_task: str | None) -> str:
@@ -335,7 +343,12 @@ class Runtime:
         mode = self.workspace.session_mode.env_value()
         if self.readonly or self.generated_root is None or not persist:
             result = render_task_view(
-                self.workspace, task_id, write_manifest=False, session_mode=mode, persist_output=False,
+                self.workspace,
+                task_id,
+                write_manifest=False,
+                session_mode=mode,
+                persist_output=False,
+                use_published=True,
             )
         else:
             result = render_task_view(
@@ -344,6 +357,7 @@ class Runtime:
                 output_path=self._ensure(self.generated_root / conversation) / "memory.md",
                 write_manifest=False,
                 session_mode=mode,
+                use_published=True,
             )
         content = str(result["content"])
         note = self.environment.get(SESSION_NOTE_ENV, "").strip()
@@ -535,7 +549,12 @@ def pre_invocation(runtime: Runtime, payload: dict[str, object]) -> dict[str, ob
         transcript = Transcript()
         new_launch = state.get("launch") != runtime.launch_id
         path = payload.get("transcriptPath")
-        offset = 0 if new_launch or path != state.get("transcript") else int(state.get("transcript_offset") or 0)
+        missing_anchor = bool(state.get("injections")) and not state.get("last_transcript_injection")
+        offset = (
+            0
+            if new_launch or path != state.get("transcript") or missing_anchor
+            else int(state.get("transcript_offset") or 0)
+        )
         transcript.scan(path, offset, marker=state.get("last_transcript_injection"),
                         marker_offset=state.get("transcript_marker_offset"))
         state["transcript"] = path if isinstance(path, str) else None
@@ -576,9 +595,10 @@ def pre_invocation(runtime: Runtime, payload: dict[str, object]) -> dict[str, ob
             state["checkpoint"] = newest_checkpoint
             return {}
 
+        for item in injections:
+            if not item.get("confirmed") and item.get("id") in transcript.injections:
+                item["confirmed"] = True
         last = injections[-1] if injections else None
-        if last is not None and not last.get("confirmed") and last.get("id") in transcript.injections:
-            last["confirmed"] = True
         reason: str | None = None
         if last is None:
             if is_subagent:
@@ -601,7 +621,15 @@ def pre_invocation(runtime: Runtime, payload: dict[str, object]) -> dict[str, ob
                     f"agy did not add the injected memory to this conversation in {attempts} attempts."
                 )
             reason = str(last.get("reason") or "resumed")
-        elif transcript.checkpoint > int(state.get("checkpoint", -1)) and transcript.checkpoint >= int(last.get("steps", 0)):
+        elif (
+            transcript.checkpoint > int(state.get("checkpoint", -1))
+            and transcript.checkpoint >= int(last.get("steps", 0))
+            and (
+                transcript.checkpoint_offset is None
+                or not isinstance(state.get("transcript_marker_offset"), int)
+                or transcript.checkpoint_offset > int(state["transcript_marker_offset"])
+            )
+        ):
             reason = "compaction"
         elif new_launch or state.get("last_transcript_injection") != last.get("id"):
             reason = "refresh"

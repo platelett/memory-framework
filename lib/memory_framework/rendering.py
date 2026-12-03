@@ -17,6 +17,11 @@ from .errors import ValidationError
 from .models import CoverageIssue, MemoryRecord, TaskType
 from .modes import MEMORY_MAIN_WORKSPACE_ENV, active_session_mode, parse_session_mode
 from .parsing import load_task_types
+from .published import (
+    load_task_types_with_published_fallback,
+    matching_task_issues,
+    resolve_snapshot_for_task,
+)
 from .tasking import resolve_task
 from .workspace import (
     Workspace,
@@ -126,10 +131,18 @@ def _render_lazy(records: list[MemoryRecord]) -> str:
     return "\n".join(f"- {condition}" for condition in conditions)
 
 
-def _lazy_loader_hint(script: Path | str, *, include_local: bool = True, workspace_root: Path | str | None = None) -> str:
+def _lazy_loader_hint(
+    script: Path | str,
+    *,
+    include_local: bool = True,
+    workspace_root: Path | str | None = None,
+    generation_id: str | None = None,
+) -> str:
     command = f"python3 {shlex.quote(str(script))}"
     if workspace_root is not None:
         command += f" --workspace {shlex.quote(str(workspace_root))}"
+    if generation_id is not None:
+        command += f" --generation {shlex.quote(generation_id)}"
     if not include_local:
         command += " --exclude-local"
     return (
@@ -141,10 +154,18 @@ def _lazy_loader_hint(script: Path | str, *, include_local: bool = True, workspa
     )
 
 
-def _record_loader_hint(script: Path | str, *, include_local: bool = True, workspace_root: Path | str | None = None) -> str:
+def _record_loader_hint(
+    script: Path | str,
+    *,
+    include_local: bool = True,
+    workspace_root: Path | str | None = None,
+    generation_id: str | None = None,
+) -> str:
     command = f"python3 {shlex.quote(str(script))}"
     if workspace_root is not None:
         command += f" --workspace {shlex.quote(str(workspace_root))}"
+    if generation_id is not None:
+        command += f" --generation {shlex.quote(generation_id)}"
     if not include_local:
         command += " --exclude-local"
     return (
@@ -156,15 +177,7 @@ def _record_loader_hint(script: Path | str, *, include_local: bool = True, works
 def _matching_issues(
     issues: list[CoverageIssue], sharing: str, task: TaskType
 ) -> list[CoverageIssue]:
-    selected: list[CoverageIssue] = []
-    for issue in issues:
-        if issue.sharing != sharing:
-            continue
-        if issue.kind in {"pending-always", "stale-always", "orphan-always"}:
-            selected.append(issue)
-        elif not task.built_in and issue.task_id == task.id:
-            selected.append(issue)
-    return selected
+    return matching_task_issues(issues, sharing, task)
 
 
 def _path_inside_memory_bank(workspace: Workspace, target: Path) -> bool:
@@ -183,6 +196,7 @@ def render_task_view(
     session_mode: str | None = None,
     worktree_meta: dict[str, object] | None = None,
     persist_output: bool = True,
+    use_published: bool = False,
 ) -> dict[str, object]:
     effective_mode = (
         parse_session_mode(session_mode, explicit=True)
@@ -201,20 +215,15 @@ def render_task_view(
             )
     else:
         workspace.assert_mutable("render a task view")
-    records, standard_tasks, matrices = load_annotation_snapshot(workspace)
-    task = resolve_task(task_id, standard_tasks)
-    issues = coverage_issues(records, standard_tasks, matrices)
-    relevant_issues: list[CoverageIssue] = []
-    for sharing in ("shared", "local"):
-        if sharing == "local" and not include_local:
-            continue
-        relevant_issues.extend(_matching_issues(issues, sharing, task))
-    if relevant_issues:
-        details = "\n".join(f"- {issue.describe()}" for issue in relevant_issues)
-        raise ValidationError(
-            "task rendering requires complete fresh annotations; run the launch preflight:\n"
-            + details
-        )
+    use_pub = use_published or effective_mode.is_readonly
+    records, standard_tasks, matrices, task, generation_id = resolve_snapshot_for_task(
+        workspace,
+        task_id,
+        include_local=include_local,
+        use_published=use_pub,
+        allow_publish=not effective_mode.is_readonly,
+    )
+    bound_generation = generation_id if use_pub else None
 
     loaded: list[MemoryRecord] = []
     lazy: list[MemoryRecord] = []
@@ -274,10 +283,28 @@ def render_task_view(
         *instruction_parts,
         "# Active task type\n\n" + task.description_markdown().strip(),
         "# Materialized memory\n\n"
-        + (_record_loader_hint(workspace.framework_root / "scripts" / "load.py", include_local=include_local, workspace_root=workspace.root) if loaded else "")
+        + (
+            _record_loader_hint(
+                workspace.framework_root / "scripts" / "load.py",
+                include_local=include_local,
+                workspace_root=workspace.root,
+                generation_id=bound_generation,
+            )
+            if loaded
+            else ""
+        )
         + loaded_markdown,
         "# Lazy memory catalog\n\n"
-        + (_lazy_loader_hint(workspace.framework_root / "scripts" / "load.py", include_local=include_local, workspace_root=workspace.root) if lazy else "")
+        + (
+            _lazy_loader_hint(
+                workspace.framework_root / "scripts" / "load.py",
+                include_local=include_local,
+                workspace_root=workspace.root,
+                generation_id=bound_generation,
+            )
+            if lazy
+            else ""
+        )
         + lazy_markdown,
     ]
     content = "\n\n---\n\n".join(parts).rstrip() + "\n"
@@ -350,7 +377,7 @@ def render_task_view(
         "content": content,
         "path": target,
         "metrics": metrics,
-        "issues": relevant_issues,
+        "issues": [],
         "loaded": loaded,
         "lazy": lazy,
         "maintenance": [],
@@ -480,7 +507,7 @@ def render_auto_view(
     write_manifest: bool = True,
 ) -> dict[str, object]:
     workspace.assert_mutable("render an Auto view")
-    standard = load_task_types(workspace.tasks_dir)
+    standard = load_task_types_with_published_fallback(workspace)
     lines = [
         _read_instruction(workspace, "common.md"),
         "",

@@ -11,6 +11,7 @@ from .errors import MemoryFrameworkError, PublicationError, ValidationError
 from .models import CoverageIssue, TaskType
 from .migrations import bind_approved_task_versions
 from .modes import active_session_mode
+from .published import publish_workspace_snapshot, resolve_snapshot_for_task
 from .relabel import CLASSIFICATION_GUIDANCE, apply_relabel, prepare_relabel
 from .tasking import resolve_task
 from .workspace import Workspace, atomic_write_json
@@ -39,14 +40,23 @@ def ensure_task_annotations(
 ) -> None:
     """Own publication in the framework; leave semantic classification to the launching client."""
     if readonly or workspace.is_readonly:
-        _, issues = relevant_task_issues(workspace, task_id)
-        if issues:
-            details = "\n".join(f"- {issue.describe()}" for issue in issues)
+        try:
+            resolve_snapshot_for_task(workspace, task_id, use_published=True, allow_publish=False)
+            return
+        except ValidationError as exc:
+            try:
+                _, issues = relevant_task_issues(workspace, task_id)
+            except ValidationError:
+                issues = []
+            if issues:
+                details = "\n".join(f"- {issue.describe()}" for issue in issues)
+                raise ValidationError(
+                    "readonly memory session cannot run annotation preflight; "
+                    "ensure annotations are fresh in mainline first:\n" + details
+                ) from exc
             raise ValidationError(
-                "readonly memory session cannot run annotation preflight; "
-                "ensure annotations are fresh in mainline first:\n" + details
-            )
-        return
+                f"readonly memory session cannot run annotation preflight: {exc}"
+            ) from exc
     for attempt in range(1, max_attempts + 1):
         try:
             preflight = prepare_annotation_preflight(workspace, task_id)
@@ -55,6 +65,7 @@ def ensure_task_annotations(
                 raise
             continue
         if not preflight.issues:
+            publish_workspace_snapshot(workspace)
             return
         print(
             f"Preparing memories for {task_id} with {client_name} "

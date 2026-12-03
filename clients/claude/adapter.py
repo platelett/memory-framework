@@ -24,6 +24,7 @@ from memory_framework.modes import (
 )
 from memory_framework.parsing import load_task_types
 from memory_framework.preflight import ANNOTATION_CLASSIFIER_INSTRUCTIONS, ensure_task_annotations
+from memory_framework.published import load_task_types_with_published_fallback
 from memory_framework.rendering import render_auto_view, render_task_view
 from memory_framework.tasking import BUILT_IN_TASKS, resolve_task
 from memory_framework.workspace import (
@@ -104,13 +105,18 @@ class ClaudeAdapter:
             return external_launch_root(self.workspace.root, create=False) / "state" / "clients" / self.client_id / "registrations"
         return self.workspace.state_dir / "clients" / self.client_id / "registrations"
 
+    def _standard_tasks(self) -> dict[str, object]:
+        if self.session_mode.is_readonly:
+            return dict(load_task_types_with_published_fallback(self.workspace))
+        return dict(load_task_types(self.workspace.tasks_dir))
+
     def available_tasks(self) -> dict[str, object]:
         tasks: dict[str, object] = dict(BUILT_IN_TASKS)
-        tasks.update(load_task_types(self.workspace.tasks_dir))
+        tasks.update(self._standard_tasks())
         return tasks
 
     def available_routing_tasks(self) -> dict[str, object]:
-        return dict(load_task_types(self.workspace.tasks_dir))
+        return self._standard_tasks()
 
     def ensure_task_annotations(self, task_id: str, *, max_attempts: int = 3) -> None:
         ensure_task_annotations(
@@ -308,7 +314,7 @@ class ClaudeAdapter:
 
     def build_task_prompt(self, task_id: str, *, session_note: str = "") -> Path:
         self._last_task_id = task_id
-        standard = load_task_types(self.workspace.tasks_dir)
+        standard = self._standard_tasks()
         resolve_task(task_id, standard)
         output = self._new_launch_path()
         self._register_prompt(output, allow_readonly=True)
