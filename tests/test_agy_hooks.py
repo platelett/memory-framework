@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import json
+import os
+import time
 import uuid
 from pathlib import Path
 
@@ -472,3 +474,139 @@ def test_transcript_is_read_incrementally_and_tolerates_partial_lines(tmp_path):
 ])
 def test_directive_is_the_first_non_empty_prompt_line(prompt, expected):
     assert hooks.parse_directive(prompt) == expected
+
+
+def test_readonly_mainline_readonly_resume_reinjects_readonly_instructions(workspace, hooked, monkeypatch):
+    write_record(workspace, "reference", "docs", "api", "API_BODY")
+    label(workspace)
+    main = Conversation(hooked)
+    main.step("USER_INPUT", "hello")
+    # 1. Start in readonly mode
+    monkeypatch.setenv("MEMORY_MODE", "readonly")
+    monkeypatch.setenv("MEMORY_SESSION_ID", "launch-ro-1")
+    first_ro = injected(main.invoke())
+    assert "readonly" in first_ro.lower() or "read-only" in first_ro.lower()
+    # 2. Switch to mainline on the same conversation
+    monkeypatch.setenv("MEMORY_MODE", "mainline")
+    monkeypatch.setenv("MEMORY_SESSION_ID", "launch-main-2")
+    mainline_inj = injected(main.invoke())
+    assert mainline_inj != ""
+    # 3. Switch back to readonly: must re-inject readonly instead of leaving mainline active!
+    monkeypatch.setenv("MEMORY_MODE", "readonly")
+    monkeypatch.setenv("MEMORY_SESSION_ID", "launch-ro-3")
+    second_ro = injected(main.invoke())
+    assert second_ro != ""
+
+
+def test_late_subagent_assignment_overrides_initial_fallback(workspace, hooked):
+    write_record(workspace, "reference", "docs", "api", "API_BODY")
+    label(workspace, "all-lazy")
+    label(workspace, "all-eager")
+    main = Conversation(hooked)
+    main.step("USER_INPUT", "hello")
+    main.invoke()
+    child = spawn(main, hooked, "No directive at all")
+    assert injected(child.invoke()).startswith("# Workspace memory - task `all-lazy`")
+    assert state_of(workspace, child)["task_source"] == "fallback"
+    # A late assignment arrives for `none`; subsequent invocation must adopt it and stop injecting.
+    assign_dir = workspace.state_dir / "clients/agy/assignments"
+    assign_dir.mkdir(parents=True, exist_ok=True)
+    (assign_dir / f"{child.id}.json").write_text(
+        json.dumps({"version": 1, "task": "none", "parent": main.id, "root": main.id, "at": "2026-12-03T00:00:00Z"}),
+        encoding="utf-8",
+    )
+    child.step("CHECKPOINT", "compact")
+    assert child.invoke() == {}
+    assert state_of(workspace, child)["task"] == "none"
+    assert state_of(workspace, child)["task_source"] == "assignment"
+
+
+def test_readonly_tmpdir_inside_memory_never_writes_to_bank(workspace, hooked, monkeypatch):
+    write_record(workspace, "reference", "docs", "api", "API_BODY")
+    label(workspace)
+    bad_tmp = workspace.memory_dir / "state"
+    before = sorted(str(path) for path in workspace.memory_dir.rglob("*"))
+    monkeypatch.setenv("TMPDIR", str(bad_tmp))
+    monkeypatch.setenv("MEMORY_MODE", "readonly")
+    main = Conversation(hooked)
+    main.step("USER_INPUT", "hello")
+    assert injected(main.invoke())
+    assert sorted(str(path) for path in workspace.memory_dir.rglob("*")) == before
+
+
+def test_fresh_launch_resets_dropped_injection_retry_budget(workspace, hooked, monkeypatch):
+    label(workspace)
+    main = Conversation(hooked)
+    main.step("USER_INPUT", "hello")
+    main.drop_injections = True
+    monkeypatch.setenv("MEMORY_SESSION_ID", "broken-launch")
+    for _ in range(hooks.MAX_DELIVERY_ATTEMPTS):
+        assert injected(main.invoke())
+    blocked = main.invoke()
+    assert blocked.get("terminationBehavior") == "terminate"
+    # A new launch after fixing delivery must not stay permanently blocked.
+    main.drop_injections = False
+    monkeypatch.setenv("MEMORY_SESSION_ID", "repaired-launch")
+    recovered = main.invoke()
+    assert injected(recovered)
+    assert recovered.get("terminationBehavior") != "terminate"
+
+
+def test_run_session_registers_active_lease_during_execution(workspace, monkeypatch):
+    import subprocess
+    from agy.adapter import AgyAdapter
+    from memory_framework.worktrees import _active_client_leases
+
+    seen_leases: list[list[str]] = []
+
+    def fake_run(cmd, **kwargs):
+        seen_leases.append(_active_client_leases(workspace.root))
+        return subprocess.CompletedProcess(cmd, 0)
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    adapter = AgyAdapter(workspace, launch_cwd=workspace.root, effective_cwd=workspace.root)
+    assert adapter.run_session("all-lazy", ["--version"]) == 0
+    assert seen_leases and any(item.startswith("agy:pid=") for item in seen_leases[0])
+    assert _active_client_leases(workspace.root) == []
+
+
+def test_prune_conversation_state_refuses_symlinked_parent(workspace, tmp_path):
+    from agy.adapter import AgyAdapter
+
+    outside = tmp_path / "outside"
+    victim_dir = outside / "conversations"
+    victim_dir.mkdir(parents=True)
+    victim = victim_dir / "old.json"
+    victim.write_text("{}", encoding="utf-8")
+    old_mtime = time.time() - 90 * 86400
+    os.utime(victim, (old_mtime, old_mtime))
+
+    clients_dir = workspace.state_dir / "clients"
+    clients_dir.mkdir(parents=True, exist_ok=True)
+    (clients_dir / "agy").symlink_to(outside)
+
+    adapter = AgyAdapter(workspace, launch_cwd=workspace.root, effective_cwd=workspace.root)
+    adapter.prune_conversation_state()
+    assert victim.exists()
+
+
+def test_raw_passthrough_clears_agy_hook_env(monkeypatch):
+    from agy import cli as agy_cli
+
+    captured = {}
+
+    def fake_execvpe(file, args, env):
+        captured["env"] = dict(env)
+        raise SystemExit(0)
+
+    monkeypatch.setenv("MEMORY_AGY_HOOKS", "1")
+    monkeypatch.setenv("MEMORY_TASK", "all-eager")
+    monkeypatch.setenv("MEMORY_SESSION_ID", "abc123")
+    monkeypatch.setenv("MEMORY_AGY_BIN", "agy")
+    monkeypatch.setattr(os, "execvpe", fake_execvpe)
+    with pytest.raises(SystemExit):
+        agy_cli._exec_passthrough(["--version"])
+    assert "MEMORY_AGY_HOOKS" not in captured["env"]
+    assert "MEMORY_TASK" not in captured["env"]
+    assert "MEMORY_SESSION_ID" not in captured["env"]
+

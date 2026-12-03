@@ -125,6 +125,7 @@ class Transcript:
         self.sender: str | None = None
         self.first_message: str | None = None
         self.injections: set[str] = set()
+        self.last_injection: str | None = None
 
     def scan(self, path: object, offset: int) -> None:
         self.offset = max(0, int(offset))
@@ -159,7 +160,10 @@ class Transcript:
                 content = step.get("content")
                 if not isinstance(content, str):
                     continue
-                self.injections.update(_INJECTION_RE.findall(content))
+                found = _INJECTION_RE.findall(content)
+                if found:
+                    self.injections.update(found)
+                    self.last_injection = found[-1]
                 if self.first_message is None:
                     match = _MESSAGE_RE.search(content)
                     if match:
@@ -460,6 +464,8 @@ def pre_invocation(runtime: Runtime, payload: dict[str, object]) -> dict[str, ob
         transcript.scan(payload.get("transcriptPath"), int(state.get("transcript_offset") or 0))
         state["transcript_offset"] = transcript.offset
         state["model_steps"] = int(state.get("model_steps") or 0) + transcript.model_steps
+        if transcript.last_injection is not None:
+            state["last_transcript_injection"] = transcript.last_injection
         injections = state["injections"]
         assert isinstance(injections, list)
         new_launch = state.get("launch") != runtime.launch_id
@@ -469,6 +475,14 @@ def pre_invocation(runtime: Runtime, payload: dict[str, object]) -> dict[str, ob
             if not isinstance(task, str):
                 task, source, parent = resolve_subagent_task(runtime, conversation, payload, transcript)
                 state.update(task=task, task_source=source, parent=parent)
+            elif state.get("task_source") == "fallback":
+                # Re-check in case an authoritative parent assignment arrived after the initial fallback.
+                late_task, late_source, late_parent = resolve_subagent_task(
+                    runtime, conversation, {**payload, "invocationNum": 1}, transcript
+                )
+                if late_source != "fallback":
+                    task = late_task
+                    state.update(task=task, task_source=late_source, parent=late_parent)
         elif new_launch or not isinstance(task, str):
             task = runtime.launch_task
             state.update(task=task, task_source="launch")
@@ -492,10 +506,11 @@ def pre_invocation(runtime: Runtime, payload: dict[str, object]) -> dict[str, ob
                 reason = "initial" if int(state["model_steps"]) == 0 else "resumed"
         elif not last.get("confirmed"):
             # The engine drops a hook's steps when it cannot use the output, and then calls the
-            # model anyway. The step is not in the transcript, so this conversation has no Memory.
+            # model anyway. Count unconfirmed attempts within the active launch so a repaired
+            # subsequent launch is not permanently blocked by prior failed launches.
             attempts = 0
             for item in reversed(injections):
-                if item.get("confirmed"):
+                if item.get("confirmed") or item.get("launch") != runtime.launch_id:
                     break
                 attempts += 1
             if attempts >= MAX_DELIVERY_ATTEMPTS:
@@ -505,7 +520,10 @@ def pre_invocation(runtime: Runtime, payload: dict[str, object]) -> dict[str, ob
             reason = str(last.get("reason") or "resumed")
         elif transcript.checkpoint > int(state.get("checkpoint", -1)) and transcript.checkpoint >= int(last.get("steps", 0)):
             reason = "compaction"
-        elif new_launch or last.get("task") != task:
+        elif new_launch or last.get("task") != task or (
+            state.get("last_transcript_injection") is not None
+            and state.get("last_transcript_injection") != last.get("id")
+        ):
             reason = "refresh"
         if reason is None:
             state["checkpoint"] = newest_checkpoint
@@ -513,9 +531,16 @@ def pre_invocation(runtime: Runtime, payload: dict[str, object]) -> dict[str, ob
 
         rendered = runtime.render(task, conversation, root_agent=not is_subagent)
         digest = hashlib.sha256(str(rendered["content"]).encode("utf-8")).hexdigest()
-        if reason == "refresh" and last is not None and last.get("task") == task and last.get("sha256") == digest:
+        last_seen = state.get("last_transcript_injection")
+        if (
+            reason == "refresh"
+            and last is not None
+            and last.get("task") == task
+            and last.get("sha256") == digest
+            and (last_seen is None or last_seen == last.get("id"))
+        ):
             state["checkpoint"] = newest_checkpoint
-            return {}  # Same task and unchanged Memory: the conversation already has it.
+            return {}  # Same task, unchanged Memory, and still the newest injection in the transcript.
         injection_id = os.urandom(6).hex()
         text = compose(runtime, state, task, reason, rendered, injection_id)
         steps = payload.get("initialNumSteps")

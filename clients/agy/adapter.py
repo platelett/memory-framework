@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import json
 import os
@@ -80,35 +81,57 @@ class HookPlugin:
             )
         if status == "current" and not force:
             return self.path
-        action = "Installing" if status == "missing" else "Updating"
-        print(
-            f"{action} the {PLUGIN_NAME} agy plugin in {self.path}\n"
-            "  Its hooks do nothing in a plain agy session; only memory-agy launches activate them.",
-            file=sys.stderr, flush=True,
-        )
-        environment = os.environ.copy()
-        environment["MEMORY_AGY_ACTIVE"] = "1"
-        environment.pop(HOOKS_ENV, None)
+        lock_key = hashlib.sha256(str(self.plugin_root).encode("utf-8")).hexdigest()[:16]
+        lock_path = Path(tempfile.gettempdir()) / f"memory-agy-plugin-{os.getuid()}-{lock_key}.lock"
+        fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), 0o600)
         try:
-            completed = subprocess.run(
-                [self.executable, "plugin", "install", str(PLUGIN_SOURCE)],
-                text=True, capture_output=True, env=environment, check=False,
-                stdin=subprocess.DEVNULL, timeout=300,
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid():
+                raise MemoryFrameworkError(f"unsafe plugin install lock file: {lock_path}")
+            os.fchmod(fd, 0o600)
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            status = self.status()
+            if status == "disabled":
+                raise ValidationError(
+                    f"the {PLUGIN_NAME} agy plugin is disabled, so Memory cannot be injected.\n"
+                    f"Enable it with: agy plugin enable {PLUGIN_NAME}"
+                )
+            if status == "current" and not force:
+                return self.path
+            action = "Installing" if status == "missing" else "Updating"
+            print(
+                f"{action} the {PLUGIN_NAME} agy plugin in {self.path}\n"
+                "  Its hooks do nothing in a plain agy session; only memory-agy launches activate them.",
+                file=sys.stderr, flush=True,
             )
-        except (OSError, subprocess.TimeoutExpired) as exc:
-            raise MemoryFrameworkError(f"cannot install the {PLUGIN_NAME} agy plugin: {exc}") from exc
-        if completed.returncode != 0:
-            detail = (completed.stderr or completed.stdout).strip()
-            raise MemoryFrameworkError(
-                f"agy plugin install exited with status {completed.returncode}: {detail}"
-            )
-        status = self.status()
-        if status != "current":
-            raise MemoryFrameworkError(
-                f"the {PLUGIN_NAME} agy plugin is {status} after installation at {self.path}; "
-                "the session was not started"
-            )
-        return self.path
+            environment = os.environ.copy()
+            environment["MEMORY_AGY_ACTIVE"] = "1"
+            environment.pop(HOOKS_ENV, None)
+            try:
+                completed = subprocess.run(
+                    [self.executable, "plugin", "install", str(PLUGIN_SOURCE)],
+                    text=True, capture_output=True, env=environment, check=False,
+                    stdin=subprocess.DEVNULL, timeout=300,
+                )
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                raise MemoryFrameworkError(f"cannot install the {PLUGIN_NAME} agy plugin: {exc}") from exc
+            if completed.returncode != 0:
+                detail = (completed.stderr or completed.stdout).strip()
+                raise MemoryFrameworkError(
+                    f"agy plugin install exited with status {completed.returncode}: {detail}"
+                )
+            status = self.status()
+            if status != "current":
+                raise MemoryFrameworkError(
+                    f"the {PLUGIN_NAME} agy plugin is {status} after installation at {self.path}; "
+                    "the session was not started"
+                )
+            return self.path
+        finally:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            finally:
+                os.close(fd)
 
 
 # Reuse the existing prompt leases, rendering and preference implementation.
@@ -218,14 +241,37 @@ class AgyAdapter(ClaudeAdapter):
                 return True
         return False
 
+    @staticmethod
+    def _is_safe_owned_dir_chain(base: Path, target: Path) -> bool:
+        try:
+            rel = target.relative_to(base)
+        except ValueError:
+            return False
+        current = base
+        for part in (".", *rel.parts):
+            if part != ".":
+                current = current / part
+            if not os.path.lexists(current):
+                return False
+            try:
+                meta = current.lstat()
+            except OSError:
+                return False
+            if stat.S_ISLNK(meta.st_mode) or not stat.S_ISDIR(meta.st_mode):
+                return False
+            if meta.st_uid != os.getuid():
+                return False
+        return True
+
     def prune_conversation_state(self) -> None:
         """Drop hook state of conversations untouched for a long time."""
         limit = time.time() - CONVERSATION_STATE_DAYS * 86400
+        base = self._external_root if self._use_external_runtime else self.workspace.memory_dir
         roots = [self.hook_state_root / "conversations", self.hook_state_root / "assignments"]
         if not self._use_external_runtime:
             roots.append(self.workspace.generated_dir / "clients" / self.client_id / "conversations")
         for root in roots:
-            if root.is_symlink() or not root.is_dir():
+            if not self._is_safe_owned_dir_chain(base, root):
                 continue
             for entry in root.iterdir():
                 try:
@@ -366,6 +412,8 @@ class AgyAdapter(ClaudeAdapter):
             task_id, auto_instructions=auto_instructions, session_note=session_note,
             handoff_contract=handoff_contract,
         )
+        lease_path = self._new_launch_path()
+        self._register_prompt(lease_path, allow_readonly=True)
         try:
             status = subprocess.run(
                 [self.executable, *arguments],
@@ -373,6 +421,8 @@ class AgyAdapter(ClaudeAdapter):
             ).returncode
         except OSError as exc:
             raise MemoryFrameworkError(f"cannot launch Antigravity: {exc}") from exc
+        finally:
+            self.release_prompt(lease_path)
         if status == 0 and not self.injection_recorded():
             print(
                 "note: no Memory hook ran in this agy session. If you sent a request, check that "

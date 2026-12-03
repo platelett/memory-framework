@@ -79,8 +79,18 @@ def ensure_external_private_directory(path: Path) -> Path:
 
 
 def external_readonly_runtime_root(workspace_root: Path) -> Path:
-    digest = hashlib.sha256(str(workspace_root.resolve()).encode("utf-8")).hexdigest()[:16]
-    base = Path(tempfile.gettempdir()).resolve() / f"memory-framework-{os.getuid()}" / "readonly" / digest
+    resolved_ws = workspace_root.resolve()
+    memory_root = resolved_ws / ".memory"
+    digest = hashlib.sha256(str(resolved_ws).encode("utf-8")).hexdigest()[:16]
+    tmp_root = Path(tempfile.gettempdir()).resolve()
+    if tmp_root == memory_root or memory_root in tmp_root.parents:
+        fallback = Path("/tmp").resolve()
+        if fallback == memory_root or memory_root in fallback.parents:
+            raise ValidationError(
+                f"cannot allocate readonly runtime directory outside {memory_root}"
+            )
+        tmp_root = fallback
+    base = tmp_root / f"memory-framework-{os.getuid()}" / "readonly" / digest
     return ensure_external_private_directory(base)
 
 

@@ -221,7 +221,15 @@ def _exec_passthrough(arguments: list[str]) -> None:
     command = [executable, *arguments]
     environment = os.environ.copy()
     environment["MEMORY_AGY_ACTIVE"] = "1"
-    environment.pop("MEMORY_FRAMEWORK_HANDOFF", None)
+    for name in (
+        "MEMORY_AGY_HOOKS",
+        "MEMORY_AGY_AUTO_INSTRUCTIONS",
+        "MEMORY_AGY_SESSION_NOTE",
+        "MEMORY_SESSION_ID",
+        "MEMORY_TASK",
+        "MEMORY_FRAMEWORK_HANDOFF",
+    ):
+        environment.pop(name, None)
     try:
         if os.sep not in executable:
             os.execvpe(executable, command, environment)
