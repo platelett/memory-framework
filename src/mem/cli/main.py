@@ -30,11 +30,13 @@ from mem.store.loader import (
     compute_engine_digest,
     load_store_graph,
     load_workspace_manifest,
+    verify_frozen_manifest,
 )
 from mem.store.publish import (
     load_published_manifest,
     materialize_frozen_bundle,
 )
+from mem.store.runtime import refresh_session_pin
 
 
 def _default_workspace(arg_ws: str | None) -> Path:
@@ -68,6 +70,8 @@ def _cmd_prepare(args: argparse.Namespace) -> int:
 
 def _cmd_render(args: argparse.Namespace) -> int:
     frozen = active_frozen_manifest(args.frozen_manifest)
+    if frozen is not None and args.output:
+        raise FrozenPolicyError("`mem render --output` is forbidden under --frozen-manifest (stdout only)")
     ws = None if (frozen is not None and not args.workspace) else _default_workspace(args.workspace)
     res = render_profile_payload(
         repo_root=ws,
@@ -393,11 +397,43 @@ def _cmd_workspace_status(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_verify_frozen(args: argparse.Namespace) -> int:
+    fm = verify_frozen_manifest(
+        args.manifest,
+        expected_outer_sha256=args.expected_sha256 or None,
+        verify_engine=True,
+    )
+    out = {
+        "ok": True,
+        "api_version": API_VERSION,
+        "manifest": str(fm.path),
+        "outer_file_sha256": fm.outer_file_sha256,
+        "manifest_sha256": fm.manifest_sha256,
+        "snapshot_sha": fm.snapshot_sha,
+        "engine_digest": fm.engine_digest,
+        "profile": fm.profile,
+        "allowed_profiles": sorted(fm.allowed_profiles),
+    }
+    if args.json:
+        _print_json(out)
+    else:
+        print(f"[MEM VERIFY-FROZEN] OK profile={fm.profile} snapshot={fm.snapshot_sha[:12]} engine={fm.engine_digest[:12]}")
+    return 0
+
+
+def _cmd_heartbeat(args: argparse.Namespace) -> int:
+    ok = refresh_session_pin(args.session_id)
+    if args.json:
+        _print_json({"ok": ok, "session_id": args.session_id})
+    return 0 if ok else 2
+
+
 def _cmd_hook(args: argparse.Namespace) -> int:
+    frozen = active_frozen_manifest(args.frozen_manifest)
     raw = sys.stdin.read().strip()
     payload = json.loads(raw) if raw else {}
     if args.client == "agy":
-        resp = handle_agy_hook(args.event, payload)
+        resp = handle_agy_hook(args.event, payload, frozen_override=frozen)
         print(json.dumps(resp, ensure_ascii=False))
         return 0
     raise MemError(f"Unsupported hook client: {args.client}")
@@ -512,6 +548,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_ws_st.add_argument("--workspace", default=None)
     p_ws_st.add_argument("--json", action="store_true")
     p_ws_st.set_defaults(func=_cmd_workspace_status)
+
+    p_vf = sub.add_parser("verify-frozen", help="Cryptographically verify frozen_manifest.json + inner snapshot + engine")
+    p_vf.add_argument("manifest", help="Path to frozen_manifest.json")
+    p_vf.add_argument("--expected-sha256", default=None)
+    p_vf.add_argument("--json", action="store_true")
+    p_vf.set_defaults(func=_cmd_verify_frozen)
+
+    p_hb = sub.add_parser("heartbeat", help="Renew live session pin heartbeat (for remote NFS clients)")
+    p_hb.add_argument("--session-id", required=True)
+    p_hb.add_argument("--json", action="store_true")
+    p_hb.set_defaults(func=_cmd_heartbeat)
 
     p_hk = sub.add_parser("hook", help="Client hook runner (gated by MEM_AGY_HOOKS=1)")
     p_hk.add_argument("client", choices=["agy"])

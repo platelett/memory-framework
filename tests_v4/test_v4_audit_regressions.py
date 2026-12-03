@@ -72,8 +72,12 @@ def test_p02_p03_frozen_inner_tamper_symlink_omitted_and_command_gates(tmp_path:
     assert "all-lazy" not in fm.allowed_profiles
     assert "OMITTED_SECRET" not in (fm.snapshot_dir / "manifest.json").read_text(encoding="utf-8")
 
-    # P0-3: `get`, `find`, `export` cannot see omitted entries or unlisted profiles; `check` & `workspace status` fail closed
+    # P0-3: `get`, `find`, `export` cannot see omitted entries or unlisted profiles; `check`, `workspace status`, `render --output` fail closed
     assert _run_mem("--frozen-manifest", str(fm_path), "get", "--profile", "all-eager", "When vis").returncode != 0
+    assert _run_mem("--frozen-manifest", str(fm_path), "render", "--profile", "op", "--output", str(tmp_path / "evil.md")).returncode != 0
+    assert not (tmp_path / "evil.md").exists()
+    r_vf = _run_mem("verify-frozen", str(fm_path), "--expected-sha256", fm.outer_file_sha256, "--json")
+    assert r_vf.returncode == 0 and json.loads(r_vf.stdout)["ok"] is True
     r_find = _run_mem("--frozen-manifest", str(fm_path), "find", "OMITTED_SECRET", "--json")
     assert r_find.returncode == 0 and json.loads(r_find.stdout)["hits"] == []
     r_exp = _run_mem("--frozen-manifest", str(fm_path), "export")
@@ -228,3 +232,44 @@ def test_p16_migrate_rejects_stale_v3_annotations(tmp_path: Path) -> None:
     with pytest.raises(MigrationError, match="stale"):
         migrate_v3_to_v4(src, tmp_path / "v4_out")
     assert not (tmp_path / "v4_out" / ".memory").exists()
+
+    # Even when always AND task carry the SAME stale hash != on-disk bytes, migration MUST fail closed (P1-6!)
+    (src / ".memory" / "annotations" / "matrix.json").write_text(
+        json.dumps(
+            {
+                "always": {"reference.hw.r1": {"label": "not-always", "record_hash": "matching_but_stale"}},
+                "tasks": {"t1": {"task_hash": "th", "records": {"reference.hw.r1": {"label": "eager", "record_hash": "matching_but_stale"}}}},
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(MigrationError, match="stale"):
+        migrate_v3_to_v4(src, tmp_path / "v4_out2")
+
+
+def test_p06_agy_batched_subagents_validation(tmp_path: Path) -> None:
+    state = tmp_path / "state"
+    repo = _mk_store(tmp_path / "repo", "demo", entries=[{"scope": "hw", "slug": "a", "title": "A", "when": "When A", "body": "B"}])
+    publish_store_snapshots(repo, state_base=state)
+    env = {"MEM_AGY_HOOKS": "1", "MEM_WORKSPACE": str(repo), "MEM_PROFILE": "all-lazy"}
+    # Batched Subagents where 2nd prompt is missing Memory-Profile MUST be denied!
+    res = handle_agy_hook(
+        "PreToolUse",
+        {
+            "conversationId": "root",
+            "toolCall": {
+                "id": "batch1",
+                "name": "invoke_subagent",
+                "args": {
+                    "Subagents": [
+                        {"Prompt": "Memory-Profile: all-lazy\nTask 1"},
+                        {"Prompt": "Task 2 missing directive"},
+                    ]
+                },
+            },
+        },
+        env=env,
+        state_base=state,
+    )
+    assert res["decision"] == "deny"
+

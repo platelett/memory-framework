@@ -12,7 +12,7 @@ from mem.core.model import BINDING_KINDS, BUILTIN_PROFILES, Entry
 from mem.store.io import atomic_write_text, format_bindings_toml, format_pins_toml
 from mem.store.loader import FrozenManifest, load_store_graph
 from mem.store.publish import publish_store_snapshots
-from mem.store.runtime import checkout_id_for, state_lock
+from mem.store.runtime import store_writer_lock
 
 
 def _parse_bind_args(bind_args: list[str]) -> dict[str, str]:
@@ -64,8 +64,7 @@ def publish_bindings(
         raise FrozenPolicyError("`mem publish` is forbidden under --frozen-manifest")
 
     root = Path(repo_root).expanduser().resolve()
-    lock_name = f"writer:{checkout_id_for(root)}"
-    with state_lock(lock_name, base=state_base):
+    with store_writer_lock(root):
         graph = load_store_graph(root, include_local=True, validate_cites=validate_cites)
         primary = graph.primary
 
@@ -186,5 +185,24 @@ def publish_bindings(
                         entries=tmap,
                     ),
                 )
+
+        # Prune orphan bindings across EVERY profile in bindings/ & bindings.local/ (not just active profile! P1-3)
+        if prune_orphans:
+            for sharing, bmap_all in (("shared", primary.shared_bindings), ("local", primary.local_bindings)):
+                bdir = primary.memory_dir / ("bindings" if sharing == "shared" else "bindings.local")
+                for other_pid, pb in sorted(bmap_all.items()):
+                    if prof_obj is not None and other_pid == prof_obj.id:
+                        continue
+                    cleaned = {u: (r.binding, r.digest) for u, r in pb.entries.items() if u in valid_uris}
+                    if len(cleaned) != len(pb.entries):
+                        bdir.mkdir(parents=True, exist_ok=True)
+                        atomic_write_text(
+                            bdir / f"{other_pid}.toml",
+                            format_bindings_toml(
+                                profile=other_pid,
+                                profile_digest=pb.profile_digest,
+                                entries=cleaned,
+                            ),
+                        )
 
         return publish_store_snapshots(root, state_base=state_base, validate_cites=validate_cites)

@@ -31,11 +31,31 @@ from mem.store.io import (
 from mem.store.loader import load_store_graph, validate_scope_path
 
 
+_V3_TASK_CLASSIFICATION_POLICY = """Use a recall-biased balance. Consider applicability frequency,
+miss cost, whether ordinary task input reliably reveals the trigger, and the attention cost of
+preloading the body. Choose eager when the record is frequently applicable, or when a miss is
+costly and the trigger is not reliably self-identifying. Choose lazy for narrow shape-, API-,
+file-, experiment-, or failure-specific knowledge when the trigger is recognizable or delayed
+reading is inexpensive. Non-obvious content alone does not justify eager. On a genuine tie,
+choose eager; do not target a numerical split. Use context metrics as evidence of attention cost,
+not as a quota. Classify from the label-free corpus only; never consult previous labels or generated
+annotation artifacts."""
+
+
 def _v3_record_content_hash(raw_bytes: bytes) -> str:
-    """Match v3 memory_framework `record.content_hash` (`sha256` of normalized LF text or raw UTF-8)."""
-    # Compute SHA-256 of exact UTF-8 text matching v3 parsing.py
-    text = raw_bytes.decode("utf-8").replace("\r\n", "\n")
-    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+    """Exact match with v3 `parsing.py:47` (`hashlib.sha256(raw).hexdigest()`)."""
+    return hashlib.sha256(raw_bytes).hexdigest()
+
+
+def _v3_task_annotation_hash(raw_task_bytes: bytes) -> str:
+    """Exact match with v3 `annotations.py:107` (`task_annotation_hash`)."""
+    task_content_hash = hashlib.sha256(raw_task_bytes).hexdigest()
+    payload = {
+        "task_description": task_content_hash,
+        "classification_policy": _V3_TASK_CLASSIFICATION_POLICY,
+    }
+    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
 
 
 def _parse_v3_record(src_mem: Path, path: Path) -> tuple[dict[str, Any], str, str]:
@@ -61,7 +81,8 @@ def _parse_v3_record(src_mem: Path, path: Path) -> tuple[dict[str, Any], str, st
 def _parse_v3_task_type(src_mem: Path, path: Path) -> dict[str, Any]:
     if path.is_symlink() or has_symlink_component(src_mem, path):
         raise MigrationError(f"Refusing symlink v3 task-type file: {path}")
-    raw = path.read_text(encoding="utf-8")
+    raw_bytes = path.read_bytes()
+    raw = raw_bytes.decode("utf-8")
     tid = path.stem
     title = tid
     desc_lines: list[str] = []
@@ -90,7 +111,7 @@ def _parse_v3_task_type(src_mem: Path, path: Path) -> dict[str, Any]:
         "description": " ".join(desc_lines).strip(),
         "positive_examples": pos,
         "negative_examples": neg,
-        "raw_hash": hashlib.sha256(raw.replace("\r\n", "\n").encode("utf-8")).hexdigest(),
+        "task_hash": _v3_task_annotation_hash(raw_bytes),
     }
 
 
@@ -109,9 +130,10 @@ def _verify_v3_freshness(
     mat_shared: dict[str, Any],
     mat_local: dict[str, Any],
 ) -> None:
-    """Reject stale or missing v3 annotations BEFORE translating so stale labels are NEVER certified fresh (P1-6)."""
+    """Reject stale/missing v3 record OR task hashes against actual on-disk bytes BEFORE translating (P1-6)."""
     for rec in v3_records:
         rid = rec["legacy_id"]
+        actual_rec_hash = rec["raw_hash"]
         mat = mat_shared if rec["sharing"] == "shared" else mat_local
         always_cell = (mat.get("always") or {}).get(rid)
         if not isinstance(always_cell, dict):
@@ -120,22 +142,30 @@ def _verify_v3_freshness(
         al_hash = always_cell.get("record_hash")
         if al_label not in ("always", "not-always") or not al_hash:
             raise MigrationError(f"v3 record has malformed 'always' annotation: {rid}")
-        # Check record_hash matches actual v3 record content (note: v3 hashes canonicalized fields or raw text)
+        if al_hash != actual_rec_hash:
+            raise MigrationError(
+                f"v3 'always' annotation is stale vs on-disk record bytes: {rid} "
+                f"({al_hash[:12]} != {actual_rec_hash[:12]})"
+            )
         if al_label == "always":
             continue
-        for tid in sorted(v3_tasks):
+        for tid, tinfo in sorted(v3_tasks.items()):
             trow = (mat.get("tasks") or {}).get(tid)
             if not isinstance(trow, dict):
                 raise MigrationError(f"v3 matrix missing task row for {tid!r} ({rec['sharing']})")
+            if trow.get("task_hash") != tinfo["task_hash"]:
+                raise MigrationError(
+                    f"v3 task row '{tid}' has stale task_hash ({trow.get('task_hash')} != {tinfo['task_hash']})"
+                )
             rcell = (trow.get("records") or {}).get(rid)
             if not isinstance(rcell, dict):
                 raise MigrationError(f"v3 record missing task annotation (refusing default lazy): {tid}/{rid}")
             if rcell.get("label") not in ("eager", "lazy"):
                 raise MigrationError(f"v3 record has invalid task label {rcell.get('label')!r}: {tid}/{rid}")
-            if rcell.get("record_hash") != al_hash:
+            if rcell.get("record_hash") != actual_rec_hash:
                 raise MigrationError(
-                    f"v3 task annotation is stale relative to always record_hash: {tid}/{rid} "
-                    f"({rcell.get('record_hash')} != {al_hash})"
+                    f"v3 task annotation is stale vs on-disk record bytes: {tid}/{rid} "
+                    f"({rcell.get('record_hash')} != {actual_rec_hash})"
                 )
 
 
@@ -402,10 +432,21 @@ def migrate_v3_to_v4(
                 "local_lazy": sum(1 for r in view.entries if r.entry.sharing == "local" and r.binding == "on-demand"),
             }
 
-        # Install staged `.memory` atomically into `dst_mem`
+        # Install staged `.memory` safely retaining original bank until rename succeeds (P1-6!)
+        old_backup: Path | None = None
         if dst_mem.exists():
-            shutil.rmtree(dst_mem)
-        os.replace(stage_mem, dst_mem)
+            old_backup = dst_root / f".memory.pre_migrate_{os.getpid()}"
+            if old_backup.exists():
+                shutil.rmtree(old_backup)
+            os.replace(dst_mem, old_backup)
+        try:
+            os.replace(stage_mem, dst_mem)
+        except Exception:
+            if old_backup is not None and old_backup.exists() and not dst_mem.exists():
+                os.replace(old_backup, dst_mem)
+            raise
+        if old_backup is not None and old_backup.exists():
+            shutil.rmtree(old_backup, ignore_errors=True)
     finally:
         shutil.rmtree(stage_parent, ignore_errors=True)
 

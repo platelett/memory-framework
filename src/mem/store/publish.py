@@ -126,7 +126,7 @@ def _build_snapshot_payload(
                 store=primary.config.store,
                 profile=up_prof,
                 entries=up_entries,
-                shared_pins=up_store.shared_pins,
+                shared_pins=graph.store_effective_pins.get(up_store_id, up_store.shared_pins),
                 local_pins={},
                 shared_bindings=up_store.shared_bindings.get(up_pid),
                 local_bindings=None,

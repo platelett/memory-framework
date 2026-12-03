@@ -64,22 +64,42 @@ def _assert_confined_no_symlink(base: Path, target: Path, *, label: str) -> None
 
 
 def _read_regular_bytes_nofollow(path: Path) -> bytes:
-    """Open a regular file with O_NOFOLLOW after verifying no symlink ancestors."""
-    _assert_no_symlinks_in_path(path)
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    """Open a regular file step-by-step via dir_fd + O_NOFOLLOW eliminating ancestor check-to-open races (P0-2)."""
+    p = path.expanduser()
+    if not p.is_absolute():
+        p = Path.cwd() / p
+    parts = [seg for seg in p.parts[1:] if seg not in ("", ".")]
+    if not parts or any(seg == ".." for seg in parts):
+        raise FrozenPolicyError(f"Unsafe path rejected in verified open: {path}")
+
+    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    file_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+
+    cur_fd = os.open(p.anchor or "/", dir_flags)
     try:
-        fd = os.open(str(path), flags)
-    except OSError as exc:
-        raise FrozenPolicyError(f"Cannot safely open {path}: {exc}") from exc
+        for seg in parts[:-1]:
+            try:
+                next_fd = os.open(seg, dir_flags, dir_fd=cur_fd)
+            except OSError as exc:
+                raise FrozenPolicyError(f"Symlink or inaccessible directory component {seg!r} in {path}: {exc}") from exc
+            os.close(cur_fd)
+            cur_fd = next_fd
+        try:
+            file_fd = os.open(parts[-1], file_flags, dir_fd=cur_fd)
+        except OSError as exc:
+            raise FrozenPolicyError(f"Symlink or inaccessible file {parts[-1]!r} in {path}: {exc}") from exc
+    finally:
+        os.close(cur_fd)
+
     try:
-        st = os.fstat(fd)
+        st = os.fstat(file_fd)
         if not os.path.stat.S_ISREG(st.st_mode):
             raise FrozenPolicyError(f"Path is not a regular file: {path}")
-        with os.fdopen(fd, "rb") as fh:
+        with os.fdopen(file_fd, "rb") as fh:
             return fh.read()
     except Exception:
         try:
-            os.close(fd)
+            os.close(file_fd)
         except OSError:
             pass
         raise
@@ -199,8 +219,10 @@ def verify_frozen_manifest(
     if inner_data.get("include_local", False):
         raise FrozenPolicyError("Frozen snapshot cannot contain host-local entries (include_local=true)")
 
-    engine_digest = str(data.get("engine_digest") or "")
-    if verify_engine and engine_digest:
+    engine_digest = str(data.get("engine_digest") or "").strip()
+    if verify_engine:
+        if not engine_digest:
+            raise FrozenPolicyError(f"Frozen manifest missing mandatory engine_digest: {p}")
         actual_engine = compute_engine_digest()
         if engine_digest != actual_engine:
             raise FrozenPolicyError(
@@ -563,7 +585,11 @@ def resolve_import_source_root(
 
     src = imp.source.strip()
     if src.startswith(("git+", "https://", "http://", "ssh://")):
-        cache_base = Path(os.environ.get("MEM_GIT_CACHE_DIR", str(Path.home() / ".local/state/mem/git-cache")))
+        # P0-4: Ignore ambient MEM_GIT_CACHE_DIR when allow_ambient_remaps=False (shared publish / freeze)!
+        if allow_ambient_remaps and os.environ.get("MEM_GIT_CACHE_DIR", "").strip():
+            cache_base = Path(os.environ["MEM_GIT_CACHE_DIR"]).expanduser().resolve()
+        else:
+            cache_base = (Path.home() / ".local" / "state" / "mem" / "git-cache").resolve()
         if not imp.commit:
             raise GraphError(f"Remote import {imp.store!r} ({src}) must pin an explicit commit/tag")
         cached = cache_base / imp.store / imp.commit
@@ -571,6 +597,14 @@ def resolve_import_source_root(
             raise GraphError(
                 f"Offline fail-closed: remote import {imp.store!r}@{imp.commit} not materialized in cache {cached}"
             )
+        # Verify cached checkout is a clean git checkout at exact pinned commit (P0-4!)
+        import subprocess
+        r_head = subprocess.run(["git", "-C", str(cached), "rev-parse", "HEAD"], capture_output=True, text=True, check=False)
+        r_stat = subprocess.run(["git", "-C", str(cached), "status", "--porcelain"], capture_output=True, text=True, check=False)
+        if r_head.returncode != 0 or not r_head.stdout.strip().startswith(imp.commit):
+            raise GraphError(f"Cached remote import {cached} HEAD does not match pinned commit {imp.commit!r}")
+        if r_stat.returncode != 0 or r_stat.stdout.strip():
+            raise GraphError(f"Cached remote import {cached} working tree is dirty")
         return cached.resolve()
 
     cand = Path(src)
@@ -593,6 +627,7 @@ class LoadedStoreGraph:
     effective_local_pins: dict[str, BindingRecord]
     import_closure_uris: dict[str, set[str]]  # upstream_store -> permitted URI closure (including transitive!)
     store_effective_shared: dict[str, dict[str, Entry]]  # store_id -> its own shared effective entries
+    store_effective_pins: dict[str, dict[str, BindingRecord]]  # store_id -> its own effective shared pins (P1-2!)
 
 
 def load_store_graph(
@@ -637,9 +672,9 @@ def load_store_graph(
                         f"Conflicting import sources for {imp.store!r}: {existing.root} vs {up_root}"
                     )
                 prev_commit = declared_commits.get(imp.store)
-                if prev_commit and imp.commit and prev_commit != imp.commit:
+                if prev_commit != imp.commit:
                     raise GraphError(
-                        f"Conflicting import commits for {imp.store!r}: {prev_commit} vs {imp.commit}"
+                        f"Conflicting import commits for {imp.store!r}: {prev_commit!r} vs {imp.commit!r}"
                     )
                 continue
             up_store = load_store(up_root, include_local=False, validate_cites=validate_cites)
@@ -700,6 +735,7 @@ def load_store_graph(
         effective_local_pins=dict(primary.local_pins) if eff_include_local else {},
         import_closure_uris=import_closure_by_store[p_id],
         store_effective_shared=store_eff_shared,
+        store_effective_pins=store_eff_pins,
     )
 
 

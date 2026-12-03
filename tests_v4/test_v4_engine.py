@@ -374,13 +374,16 @@ def test_agy_hook_coexistence_and_sibling_receipt_isolation(tmp_path: Path) -> N
     )
     assert ok["decision"] == "allow"
 
-    # Two sibling conversations share launch but load DIFFERENT on-demand entries (P1-9!)
+    # Two sibling conversations share launch but load DIFFERENT on-demand entries (P1-9 & P1-4!)
     r1 = handle_agy_hook("PreInvocation", {"conversationId": "sib-1", "rootConversationId": "sib-1", "transcript_text": ""}, env=env, state_base=state)
     r2 = handle_agy_hook("PreInvocation", {"conversationId": "sib-2", "rootConversationId": "sib-2", "transcript_text": ""}, env=env, state_base=state)
     assert "injectSteps" in r1 and "injectSteps" in r2
 
-    got_a = execute_get(queries=["When A"], repo_root=repo, state_base=state)
-    got_b = execute_get(queries=["When B"], repo_root=repo, state_base=state)
+    from mem.drivers.agy import _load_conv_state
+    gen1 = _load_conv_state("sib-1", state)["generation_id"]
+    gen2 = _load_conv_state("sib-2", state)["generation_id"]
+    got_a = execute_get(queries=["When A"], repo_root=repo, conversation_id="sib-1", generation_id=gen1, state_base=state)
+    got_b = execute_get(queries=["When B"], repo_root=repo, conversation_id="sib-2", generation_id=gen2, state_base=state)
     handle_agy_hook(
         "PostToolUse",
         {"conversationId": "sib-1", "toolCall": {"name": "run_command", "args": {"CommandLine": "mem get 'When A'"}}, "result": got_a["text"]},
@@ -390,6 +393,14 @@ def test_agy_hook_coexistence_and_sibling_receipt_isolation(tmp_path: Path) -> N
     handle_agy_hook(
         "PostToolUse",
         {"conversationId": "sib-2", "toolCall": {"name": "run_command", "args": {"CommandLine": "mem get 'When B'"}}, "result": got_b["text"]},
+        env=env,
+        state_base=state,
+    )
+    # Delayed/mismatched generation receipt MUST be ignored!
+    got_stale_gen = execute_get(queries=["When B"], repo_root=repo, conversation_id="sib-1", generation_id="stale0000000", state_base=state)
+    handle_agy_hook(
+        "PostToolUse",
+        {"conversationId": "sib-1", "toolCall": {"name": "run_command", "args": {"CommandLine": "mem get 'When B'"}}, "result": got_stale_gen["text"]},
         env=env,
         state_base=state,
     )

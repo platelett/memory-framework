@@ -112,12 +112,26 @@ def _neutral_response(event: str) -> dict[str, Any]:
     return {"decision": "allow"} if event == "PreToolUse" else {}
 
 
+def _extract_subagent_prompts(tool_args: dict[str, Any]) -> list[str]:
+    """Extract all prompts from both single `Prompt` and native batched `Subagents` list (P0-6)."""
+    prompts: list[str] = []
+    if isinstance(tool_args.get("Prompt"), str) and tool_args["Prompt"].strip():
+        prompts.append(tool_args["Prompt"])
+    subagents = tool_args.get("Subagents") or tool_args.get("subagents")
+    if isinstance(subagents, list):
+        for item in subagents:
+            if isinstance(item, dict) and isinstance(item.get("Prompt"), str):
+                prompts.append(item["Prompt"])
+    return prompts
+
+
 def handle_agy_hook(
     event: str,
     payload: dict[str, Any],
     *,
     env: dict[str, str] | None = None,
     state_base: Path | None = None,
+    frozen_override: Any | None = None,
 ) -> dict[str, Any]:
     """Handle one native `agy` hook event when `MEM_AGY_HOOKS=1` (mutual exclusion with v3 `MEMORY_AGY_HOOKS=1`, P0-6)."""
     e = env if env is not None else dict(os.environ)
@@ -130,7 +144,7 @@ def handle_agy_hook(
             "Both MEM_AGY_HOOKS=1 (v4) and MEMORY_AGY_HOOKS=1 (v3) are set; select exactly one hook generation"
         )
 
-    frozen = active_frozen_manifest(e.get("MEM_FROZEN_MANIFEST") or None)
+    frozen = frozen_override if frozen_override is not None else active_frozen_manifest(e.get("MEM_FROZEN_MANIFEST") or None)
     workspace = e.get("MEM_WORKSPACE", "").strip() or None
     default_profile = e.get("MEM_PROFILE", "").strip() or (frozen.profile if frozen else "all-lazy")
     conv_id = str(payload.get("conversationId") or payload.get("conversation_id") or payload.get("session_id") or "default")
@@ -139,32 +153,39 @@ def handle_agy_hook(
     if event == "PreToolUse":
         tool_name, call_id, tool_args = _extract_tool_call(payload)
         if tool_name == "invoke_subagent":
-            prompt = str(tool_args.get("Prompt") or "")
-            first_line = prompt.splitlines()[0].strip() if prompt.splitlines() else ""
-            m = _SUBAGENT_PROFILE_RE.match(first_line)
-            if not m:
+            prompts = _extract_subagent_prompts(tool_args)
+            if not prompts:
                 return {
                     "decision": "deny",
-                    "reason": (
-                        "Memory Framework v4: Subagent `Prompt` must start with `Memory-Profile: <profile>` "
-                        "(or `Memory-Task: <profile>`), e.g. `Memory-Profile: all-lazy`."
-                    ),
+                    "reason": "Memory Framework v4: invoke_subagent call has no Prompt.",
                 }
-            chosen = m.group(1)
+            selected: list[str] = []
             with state_lock(f"agy_conv:{conv_id}", base=state_base):
                 cstate = _load_conv_state(conv_id, state_base)
                 own_profile = str(cstate.get("profile") or (default_profile if conv_id == root_conv_id else "none"))
-                if chosen == "inherit":
-                    chosen = own_profile
-                if frozen is not None and chosen not in frozen.allowed_profiles:
-                    return {
-                        "decision": "deny",
-                        "reason": f"Memory Framework v4: Profile `{chosen}` is forbidden by frozen manifest.",
-                    }
+                for idx, prompt in enumerate(prompts, 1):
+                    first_line = prompt.splitlines()[0].strip() if prompt.splitlines() else ""
+                    m = _SUBAGENT_PROFILE_RE.match(first_line)
+                    if not m:
+                        return {
+                            "decision": "deny",
+                            "reason": (
+                                f"Memory Framework v4: Subagent {idx} `Prompt` must start with "
+                                f"`Memory-Profile: <profile>` (or `Memory-Task: <profile>`)."
+                            ),
+                        }
+                    chosen = m.group(1)
+                    if chosen == "inherit":
+                        chosen = own_profile
+                    if frozen is not None and chosen not in frozen.allowed_profiles:
+                        return {
+                            "decision": "deny",
+                            "reason": f"Memory Framework v4: Profile `{chosen}` (subagent {idx}) is forbidden by frozen manifest.",
+                        }
+                    selected.append(chosen)
                 if call_id:
                     pending = cstate.setdefault("pending_subagents", {})
-                    pending[call_id] = chosen
-                    # Bound map size
+                    pending[call_id] = selected
                     for old_k in list(pending)[:-32]:
                         pending.pop(old_k, None)
                     _save_conv_state(conv_id, cstate, state_base)
@@ -180,22 +201,28 @@ def handle_agy_hook(
             with state_lock(f"agy_conv:{conv_id}", base=state_base):
                 cstate = _load_conv_state(conv_id, state_base)
                 pending = cstate.get("pending_subagents")
-                assigned = pending.pop(call_id, None) if isinstance(pending, dict) else None
-                if assigned:
+                assigned_list = pending.pop(call_id, None) if isinstance(pending, dict) else None
+                if assigned_list:
                     _save_conv_state(conv_id, cstate, state_base)
-            if assigned:
-                for child_id in dict.fromkeys(m.lower() for m in _CHILD_CONV_RE.findall(result_text)):
-                    with state_lock(f"agy_conv:{child_id}", base=state_base):
-                        ch = _load_conv_state(child_id, state_base)
-                        ch["profile"] = assigned
-                        _save_conv_state(child_id, ch, state_base)
+            if isinstance(assigned_list, str):
+                assigned_list = [assigned_list]
+            if isinstance(assigned_list, list) and assigned_list:
+                children = list(dict.fromkeys(m.lower() for m in _CHILD_CONV_RE.findall(result_text)))
+                if len(children) != len(assigned_list) and len(set(assigned_list)) == 1:
+                    assigned_list = assigned_list[:1] * len(children)
+                if len(children) == len(assigned_list):
+                    for child_id, prof_choice in zip(children, assigned_list):
+                        with state_lock(f"agy_conv:{child_id}", base=state_base):
+                            ch = _load_conv_state(child_id, state_base)
+                            ch["profile"] = prof_choice
+                            _save_conv_state(child_id, ch, state_base)
             return {}
 
-        # Only accept `mem get` receipts from actual `run_command` tool calls invoking `mem ` AND matching active snapshot/generation (P1-4!)
-        if tool_name and tool_name != "run_command":
+        # Strict receipt verification: require run_command invoking `mem `, exact snapshot, exact generation, AND exact conversation_id (P1-4!)
+        if tool_name != "run_command":
             return {}
         cmd_line = str(tool_args.get("CommandLine") or "")
-        if cmd_line and "mem " not in cmd_line and not cmd_line.strip().startswith("mem"):
+        if "mem " not in cmd_line and not cmd_line.strip().startswith("mem"):
             return {}
 
         receipt = extract_receipt_from_tool_output(result_text)
@@ -205,16 +232,18 @@ def handle_agy_hook(
             expected_snap = str(cstate.get("snapshot_sha") or "")[:12]
             expected_gen = str(cstate.get("generation_id") or "")
             rec_snap = str(receipt.get("snapshot") or "")
+            rec_gen = str(receipt.get("generation_id") or "")
             rec_cid = receipt.get("conversation_id")
-            if expected_snap and rec_snap != expected_snap:
+            if not expected_snap or rec_snap != expected_snap:
                 return {}
-            if rec_cid and rec_cid != conv_id:
+            if not expected_gen or rec_gen != expected_gen:
                 return {}
-            gen_id = expected_gen or str(receipt.get("generation_id") or "default")
+            if rec_cid != conv_id:
+                return {}
             items = [{"short_key": str(k)} for k in receipt["keys"]]
             record_get_receipt(
                 conversation_id=conv_id,
-                generation_id=gen_id,
+                generation_id=expected_gen,
                 entries=items,
                 base=state_base,
             )
@@ -239,32 +268,44 @@ def handle_agy_hook(
             inj_id = hashlib.sha256(
                 f"{conv_id}\0{profile}\0{snap_sha or 'new'}\0{checkpoints}".encode("utf-8")
             ).hexdigest()[:12]
-            rendered = render_profile_payload(
-                repo_root=workspace,
-                profile=profile,
-                snapshot_sha=snap_sha,
-                shared_only=(frozen is not None),
-                state_base=state_base,
-                frozen=frozen,
-                require_fresh=True,
-                injection_id=inj_id,
-            )
-            eff_snap = rendered["snapshot_sha"]
+            if frozen is None and workspace:
+                with state_lock("gc_snapshots", base=state_base):
+                    rendered = render_profile_payload(
+                        repo_root=workspace,
+                        profile=profile,
+                        snapshot_sha=snap_sha,
+                        shared_only=False,
+                        state_base=state_base,
+                        frozen=None,
+                        require_fresh=True,
+                        injection_id=inj_id,
+                    )
+                    eff_snap = rendered["snapshot_sha"]
+                    owner_pid = int(e.get("MEM_OWNER_PID") or os.getppid())
+                    pin_session_snapshot(
+                        session_id=f"agy-{conv_id}",
+                        snapshot_sha=eff_snap,
+                        repo_root=Path(workspace),
+                        profile=profile,
+                        owner_pid=owner_pid,
+                        base=state_base,
+                    )
+            else:
+                rendered = render_profile_payload(
+                    repo_root=workspace,
+                    profile=profile,
+                    snapshot_sha=snap_sha,
+                    shared_only=(frozen is not None),
+                    state_base=state_base,
+                    frozen=frozen,
+                    require_fresh=True,
+                    injection_id=inj_id,
+                )
+                eff_snap = rendered["snapshot_sha"]
             gen_id = str(
                 cstate.get("generation_id")
                 or hashlib.sha256(f"{conv_id}\0{eff_snap}\0{profile}".encode("utf-8")).hexdigest()[:12]
             )
-
-            if frozen is None and workspace:
-                owner_pid = int(e.get("MEM_OWNER_PID") or os.getppid())
-                pin_session_snapshot(
-                    session_id=f"agy-{conv_id}",
-                    snapshot_sha=eff_snap,
-                    repo_root=Path(workspace),
-                    profile=profile,
-                    owner_pid=owner_pid,
-                    base=state_base,
-                )
 
             reloaded = ""
             if compacted:

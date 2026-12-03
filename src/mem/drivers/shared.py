@@ -17,7 +17,7 @@ from mem.core.render import render_entry_detail, render_view_markdown
 from mem.core.resolver import lookup_entries
 from mem.store.loader import FrozenManifest
 from mem.store.publish import load_published_manifest, manifest_entries
-from mem.store.runtime import pin_session_snapshot, read_get_receipt, record_get_receipt
+from mem.store.runtime import pin_session_snapshot, read_get_receipt, record_get_receipt, state_lock
 
 RECEIPT_MARKER_PREFIX = "<!-- MEM_GET_RECEIPT:"
 RECEIPT_MARKER_SUFFIX = " -->"
@@ -194,32 +194,45 @@ def prepare_session_payload(
     if frozen is not None and mode != "readonly":
         raise FrozenPolicyError("Frozen manifest requires mode='readonly'")
 
-    rendered = render_profile_payload(
-        repo_root=repo_root,
-        profile=profile,
-        shared_only=(frozen is not None),
-        state_base=state_base,
-        frozen=frozen,
-        require_fresh=True,
-    )
-    snap_sha = rendered["snapshot_sha"]
-    sid = session_id or f"{client}-{owner_pid or os.getpid()}-{time.time_ns()}"
-    gen_id = hashlib.sha256(f"{sid}\0{snap_sha}\0{profile}".encode("utf-8")).hexdigest()[:12]
+    if frozen is None and repo_root is not None:
+        # Acquire snapshot & register session pin inside ONE gc_snapshots critical section (P1-1!)
+        with state_lock("gc_snapshots", base=state_base):
+            rendered = render_profile_payload(
+                repo_root=repo_root,
+                profile=profile,
+                shared_only=False,
+                state_base=state_base,
+                frozen=None,
+                require_fresh=True,
+            )
+            snap_sha = rendered["snapshot_sha"]
+            sid = session_id or f"{client}-{owner_pid or os.getpid()}-{time.time_ns()}"
+            pin_session_snapshot(
+                session_id=sid,
+                snapshot_sha=snap_sha,
+                repo_root=Path(repo_root).expanduser().resolve(),
+                profile=profile,
+                owner_pid=owner_pid,
+                base=state_base,
+            )
+    else:
+        rendered = render_profile_payload(
+            repo_root=repo_root,
+            profile=profile,
+            shared_only=(frozen is not None),
+            state_base=state_base,
+            frozen=frozen,
+            require_fresh=True,
+        )
+        snap_sha = rendered["snapshot_sha"]
+        sid = session_id or f"{client}-{owner_pid or os.getpid()}-{time.time_ns()}"
 
+    gen_id = hashlib.sha256(f"{sid}\0{snap_sha}\0{profile}".encode("utf-8")).hexdigest()[:12]
     eff_cwd = (
         str(Path(repo_root).expanduser().resolve())
         if repo_root is not None
         else str(Path.cwd().resolve())
     )
-    if frozen is None and repo_root is not None:
-        pin_session_snapshot(
-            session_id=sid,
-            snapshot_sha=snap_sha,
-            repo_root=Path(repo_root).expanduser().resolve(),
-            profile=profile,
-            owner_pid=owner_pid,
-            base=state_base,
-        )
 
     env: dict[str, str] = {
         "MEM_API_VERSION": str(API_VERSION),
@@ -347,8 +360,20 @@ def build_reloaded_entries_section(
     keys = [str(item["short_key"]) for item in loaded if item.get("short_key")]
     if not keys:
         return ""
+    # Filter against valid visible short keys in snapshot so a stale/bad key never aborts compaction reload (P1-4!)
+    manifest = load_published_manifest(
+        repo_root=repo_root,
+        snapshot_sha=snapshot_sha,
+        shared_only=(frozen is not None),
+        state_base=state_base,
+        frozen=frozen,
+    )
+    valid_keys = {e.short_key for e in visible_entries_for_profile(manifest, profile=profile, frozen=frozen)}
+    filtered_keys = [k for k in keys if k in valid_keys]
+    if not filtered_keys:
+        return ""
     res = execute_get(
-        queries=keys,
+        queries=filtered_keys,
         repo_root=repo_root,
         profile=profile,
         snapshot_sha=snapshot_sha,

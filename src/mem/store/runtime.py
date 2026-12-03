@@ -128,6 +128,13 @@ def is_lease_record_alive(record: dict[str, Any], *, now: float | None = None) -
     return _pid_alive_same_host(pid, int(start_time) if start_time is not None else None)
 
 
+def store_writer_lock(repo_root: Path) -> contextlib.AbstractContextManager[None]:
+    """Store-scoped writer lock independent of MEM_STATE_DIR (and 0 bytes written inside `.memory/`, P1-3)."""
+    uid = os.getuid() if hasattr(os, "getuid") else 0
+    lock_base = Path(f"/tmp/mem_store_locks_{uid}")
+    return state_lock(f"writer:{checkout_id_for(repo_root)}", base=lock_base)
+
+
 def pin_session_snapshot(
     *,
     session_id: str,
@@ -137,10 +144,13 @@ def pin_session_snapshot(
     owner_pid: int | None = None,
     base: Path | None = None,
 ) -> Path:
-    """Pin `snapshot_sha` for an active client process under shared GC lock (P1-1)."""
+    """Pin `snapshot_sha` for an active client process under shared GC lock, verifying snapshot still exists (P1-1)."""
     target_pid = int(owner_pid) if (owner_pid and owner_pid > 0) else os.getpid()
     target_start = _proc_start_time(target_pid)
     with state_lock("gc_snapshots", base=base):
+        snap_manifest = snapshots_dir(base) / snapshot_sha / "manifest.json"
+        if not snap_manifest.is_file():
+            raise FileNotFoundError(f"Cannot pin missing or pruned snapshot {snapshot_sha}: {snap_manifest}")
         pdir = pins_dir(base)
         pdir.mkdir(parents=True, exist_ok=True)
         safe_sid = hashlib.sha256(session_id.encode("utf-8")).hexdigest()[:24]

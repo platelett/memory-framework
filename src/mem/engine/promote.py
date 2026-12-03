@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import os
 import re
 import subprocess
 from pathlib import Path
@@ -13,7 +14,7 @@ from mem.core.model import BINDING_KINDS, SLUG_RE
 from mem.store.io import atomic_write_text, format_frontmatter_markdown, resolve_confined_path
 from mem.store.loader import FrozenManifest, load_store, validate_scope_path
 from mem.store.publish import publish_store_snapshots
-from mem.store.runtime import checkout_id_for, state_lock
+from mem.store.runtime import checkout_dir, checkout_id_for, store_writer_lock
 
 from .sync import publish_bindings
 
@@ -33,6 +34,31 @@ def _git_head_sha(repo_root: Path) -> str | None:
         return r.stdout.strip() if r.returncode == 0 else None
     except OSError:
         return None
+
+
+def _snapshot_checkout_pointers(repo_root: Path, state_base: Path | None) -> dict[Path, str]:
+    cdir = checkout_dir(repo_root, state_base)
+    if not cdir.is_dir():
+        return {}
+    out: dict[Path, str] = {}
+    for link in sorted(cdir.rglob("*")):
+        if link.is_symlink():
+            out[link] = os.readlink(link)
+    return out
+
+
+def _restore_checkout_pointers(repo_root: Path, state_base: Path | None, before: dict[Path, str]) -> None:
+    cdir = checkout_dir(repo_root, state_base)
+    if cdir.is_dir():
+        for link in list(cdir.rglob("*")):
+            if link.is_symlink() and link not in before:
+                link.unlink(missing_ok=True)
+    for link, target in before.items():
+        link.parent.mkdir(parents=True, exist_ok=True)
+        tmp = link.parent / f".{link.name}.rb.{os.getpid()}"
+        tmp.unlink(missing_ok=True)
+        os.symlink(target, tmp)
+        os.replace(tmp, link)
 
 
 def _snapshot_bindings_dir(bdir: Path) -> dict[Path, bytes]:
@@ -79,10 +105,10 @@ def promote_entry(
     clean_scope = dst_scope.strip().strip("/")
     validate_scope_path(clean_scope, "promote --dst-scope")
 
-    # Lock in canonical order to prevent AB-BA deadlocks across concurrent promotions
-    lock_ids = sorted({f"writer:{checkout_id_for(s_root)}", f"writer:{checkout_id_for(d_root)}"})
-    first_lock = state_lock(lock_ids[0], base=state_base)
-    second_lock = state_lock(lock_ids[1], base=state_base) if len(lock_ids) > 1 else None
+    # Lock in canonical order using store-scoped locks independent of MEM_STATE_DIR (P1-3, P1-5)
+    ordered_roots = sorted({s_root, d_root}, key=lambda r: checkout_id_for(r))
+    first_lock = store_writer_lock(ordered_roots[0])
+    second_lock = store_writer_lock(ordered_roots[1]) if len(ordered_roots) > 1 else None
 
     with first_lock:
         if second_lock is not None:
@@ -147,7 +173,16 @@ def promote_entry(
             }
 
             dst_bindings_dir = dst_store.memory_dir / "bindings"
+            dst_local_bindings_dir = dst_store.memory_dir / "bindings.local"
             dst_bindings_backup = _snapshot_bindings_dir(dst_bindings_dir)
+            dst_local_bindings_backup = _snapshot_bindings_dir(dst_local_bindings_dir)
+            dst_ptrs_backup = _snapshot_checkout_pointers(d_root, state_base)
+
+            def _rollback_dst() -> None:
+                dst_md.unlink(missing_ok=True)
+                _restore_bindings_dir(dst_bindings_dir, dst_bindings_backup)
+                _restore_bindings_dir(dst_local_bindings_dir, dst_local_bindings_backup)
+                _restore_checkout_pointers(d_root, state_base, dst_ptrs_backup)
 
             # Step 1: Write destination entry & publish destination BEFORE touching source!
             atomic_write_text(dst_md, format_frontmatter_markdown(fm, src_entry.body))
@@ -163,19 +198,21 @@ def promote_entry(
                 else:
                     dst_pub = publish_store_snapshots(d_root, state_base=state_base, validate_cites=True)
             except Exception:
-                # Full rollback: remove newly written markdown AND restore all destination bindings!
-                dst_md.unlink(missing_ok=True)
-                _restore_bindings_dir(dst_bindings_dir, dst_bindings_backup)
+                _rollback_dst()
                 raise
 
-            # Step 2: Only AFTER destination publish succeeded, optionally remove source entry with rollback!
+            # Step 2: Only AFTER destination publish succeeded, optionally remove source entry;
+            # on ANY failure here, roll back BOTH source AND destination (entries, bindings & pointers! P1-5)
             source_removed = False
             src_pub: dict[str, Any] | None = None
             if remove_source:
                 src_md = resolve_confined_path(src_store.memory_dir, src_entry.rel_path)
                 src_raw_backup = src_md.read_bytes()
                 src_bindings_dir = src_store.memory_dir / "bindings"
+                src_local_bindings_dir = src_store.memory_dir / "bindings.local"
                 src_bindings_backup = _snapshot_bindings_dir(src_bindings_dir)
+                src_local_bindings_backup = _snapshot_bindings_dir(src_local_bindings_dir)
+                src_ptrs_backup = _snapshot_checkout_pointers(s_root, state_base)
                 src_md.unlink()
                 try:
                     src_pub = publish_bindings(
@@ -186,9 +223,11 @@ def promote_entry(
                     )
                     source_removed = True
                 except Exception:
-                    # Restore source markdown & bindings if source republish fails!
                     atomic_write_text(src_md, src_raw_backup.decode("utf-8"))
                     _restore_bindings_dir(src_bindings_dir, src_bindings_backup)
+                    _restore_bindings_dir(src_local_bindings_dir, src_local_bindings_backup)
+                    _restore_checkout_pointers(s_root, state_base, src_ptrs_backup)
+                    _rollback_dst()
                     raise
 
             return {
