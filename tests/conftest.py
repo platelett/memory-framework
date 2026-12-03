@@ -24,6 +24,15 @@ INSTRUCTIONS = {
 }
 
 
+@pytest.fixture(autouse=True)
+def isolated_agy_configuration(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """No test may install the hook plugin into, or read, the developer's real agy configuration."""
+    monkeypatch.setenv("MEMORY_AGY_PLUGIN_ROOT", str(tmp_path / "agy-plugins"))
+    monkeypatch.setenv("MEMORY_AGY_CONFIG", str(tmp_path / "agy-config.json"))
+    for name in ("MEMORY_AGY_HOOKS", "MEMORY_AGY_AUTO_INSTRUCTIONS", "MEMORY_AGY_SESSION_NOTE"):
+        monkeypatch.delenv(name, raising=False)
+
+
 @pytest.fixture
 def workspace(tmp_path: Path) -> Workspace:
     root = tmp_path / "workspace"

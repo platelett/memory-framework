@@ -1,0 +1,19 @@
+{
+  "memory-framework": {
+    "PreInvocation": [
+      {"type": "command", "command": "sh ./hook.sh PreInvocation", "timeout": 120}
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "invoke_subagent",
+        "hooks": [{"type": "command", "command": "sh ./hook.sh PreToolUse", "timeout": 60}]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "invoke_subagent|run_command",
+        "hooks": [{"type": "command", "command": "sh ./hook.sh PostToolUse", "timeout": 30}]
+      }
+    ]
+  }
+}
