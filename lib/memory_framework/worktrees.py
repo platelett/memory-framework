@@ -20,10 +20,13 @@ from typing import Iterator
 from .annotations import coverage_issues, read_matrix
 from .config import WRITE_CONFIRMATION_MODES, resolve_write_confirmation, set_write_confirmation
 from .errors import ValidationError
+from .leases import active_process
 from .models import MemoryRecord, RecordCategory, TaskType
 from .modes import MEMORY_MAIN_WORKSPACE_ENV, validate_worktree_id
 from .parsing import parse_category, parse_record, parse_task_type
-from .workspace import Workspace, atomic_write_json, discover_workspace, sha256_bytes
+from .workspace import (
+    Workspace, atomic_write_json, discover_workspace, external_launch_root, external_readonly_runtime_root, sha256_bytes,
+)
 
 
 WORKTREE_BRANCH_PREFIX = "mem/practice-"
@@ -237,16 +240,17 @@ def _verify_managed_worktree(
     return reg, meta
 
 
-def _process_start_time(pid: int) -> str | None:
-    try:
-        source = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
-        return source.rsplit(")", 1)[1].split()[19]
-    except (OSError, UnicodeDecodeError, IndexError, ValueError):
-        return None
-
-
 def _active_client_leases(wt_path: Path) -> list[str]:
-    clients_dir = wt_path / ".memory" / "state" / "clients"
+    # Older readonly registrations used the caller's temp root, including for practice sessions.
+    roots = (wt_path / ".memory", external_launch_root(wt_path, create=False),
+             external_readonly_runtime_root(wt_path, create=False))
+    active = []
+    for root in dict.fromkeys(roots):
+        active.extend(_registered_client_processes(root / "state" / "clients"))
+    return active
+
+
+def _registered_client_processes(clients_dir: Path) -> list[str]:
     if not os.path.lexists(clients_dir):
         return []
     if clients_dir.is_symlink() or not clients_dir.is_dir():
@@ -267,11 +271,10 @@ def _active_client_leases(wt_path: Path) -> list[str]:
                 if reg_file.is_symlink() or not reg_file.is_file():
                     continue
                 data = json.loads(reg_file.read_text(encoding="utf-8"))
-                pid = data.get("pid")
-                stime = data.get("process_start_time")
-                if isinstance(pid, int) and isinstance(stime, str) and _process_start_time(pid) == stime:
-                    active.append(f"{client_id}:pid={pid}")
-            except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+                process = active_process(reg_file, data)
+                if process:
+                    active.append(f"{client_id}:{process}")
+            except (OSError, UnicodeError, ValueError, AttributeError):
                 active.append(f"{client_id}:unreadable={reg_file.name}")
     return active
 
@@ -1111,6 +1114,15 @@ def render_inspect_markdown(packet: dict[str, object]) -> str:
     return "\n".join(lines).rstrip() + "\n"
 
 
+def _assert_no_client_leases(wt_id: str, wt_path: Path) -> None:
+    active_leases = _active_client_leases(wt_path)
+    if active_leases:
+        raise ValidationError(
+            f"refusing to drop practice worktree {wt_id!r} while client session(s) are active: "
+            f"{', '.join(active_leases)}"
+        )
+
+
 def drop_practice_worktrees(
     main_workspace: Workspace,
     ids: list[str],
@@ -1131,12 +1143,7 @@ def drop_practice_worktrees(
             reg, meta = _verify_managed_worktree(
                 main_workspace, wt_id, wt_path, require_expected_branch=not force
             )
-            active_leases = _active_client_leases(wt_path)
-            if active_leases:
-                raise ValidationError(
-                    f"refusing to drop practice worktree {wt_id!r} while client session(s) are active: "
-                    f"{', '.join(active_leases)}"
-                )
+            _assert_no_client_leases(wt_id, wt_path)
             expected_branch = str(meta.get("branch") or f"{WORKTREE_BRANCH_PREFIX}{wt_id}")
             if not force:
                 summary, _ = _worktree_summary(main_workspace, wt_id, wt_path)
@@ -1154,6 +1161,7 @@ def drop_practice_worktrees(
             verified_targets.append((wt_id, wt_path.resolve(), expected_branch))
 
         for wt_id, resolved_wt, branch in verified_targets:
+            _assert_no_client_leases(wt_id, resolved_wt)
             rm_args = ["worktree", "remove", *(["--force"] if force else []), str(resolved_wt)]
             _git(main_workspace.root, *rm_args, check=True)
             if branch.startswith(WORKTREE_BRANCH_PREFIX):

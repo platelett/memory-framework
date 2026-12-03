@@ -505,3 +505,198 @@ def test_distill_skill_metadata_and_clean_package_build_under_readonly_env(works
     )
     assert res.returncode == 0, res.stderr
     assert archive.is_file()
+
+
+def _wait_until(check):
+    import time
+
+    deadline = time.monotonic() + 10
+    while not check():
+        if time.monotonic() >= deadline:
+            pytest.fail("timed out waiting for the subprocess")
+        time.sleep(0.02)
+
+
+def test_frozen_startup_preserves_stale_registrations_state_and_views(workspace, tmp_path):
+    from agy.adapter import AgyAdapter
+
+    adapter = AgyAdapter(workspace)
+    prompt = adapter._new_launch_path()
+    adapter._register_prompt(prompt)
+    registry = next(adapter.registrations_dir.glob("*.json"))
+    value = json.loads(registry.read_text())
+    value["process_start_time"] = "expired"
+    registry.write_text(json.dumps(value))
+    for target in (adapter.hook_state_root / "conversations/old.json",
+                   adapter.hook_state_root / "assignments/old.json",
+                   workspace.generated_dir / "clients/agy/conversations/old"):
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if target.suffix:
+            target.write_text("{}")
+        else:
+            target.mkdir()
+        os.utime(target, (1, 1))
+    (workspace.memory_dir / "FROZEN").touch()
+    before = _tree_snapshot(workspace.memory_dir)
+    env = dict(os.environ, MEMORY_WORKSPACE=str(workspace.root), MEMORY_MODE="mainline")
+    result = subprocess.run([str(AGY_BIN), "--task", "all-lazy", "-p", "test"],
+                            cwd=workspace.root, env=env, capture_output=True, text=True)
+    assert result.returncode == 2 and "frozen" in result.stderr
+    assert _tree_snapshot(workspace.memory_dir) == before
+
+
+@pytest.mark.parametrize(("readonly", "crash_during_fork"), [(False, False), (True, False), (True, True)])
+def test_surviving_native_child_blocks_forced_drop_across_tmpdirs(workspace, tmp_path, monkeypatch,
+                                                                 readonly, crash_during_fork):
+    from agy.adapter import AgyAdapter
+    from memory_framework.errors import ValidationError
+    from memory_framework.leases import process_start_time
+    from memory_framework.worktrees import _active_client_leases, drop_practice_worktrees, ensure_practice_worktree
+
+    _init_git_repo(workspace.root)
+    practice, _ = ensure_practice_worktree(workspace, "live")
+    mode = "readonly" if readonly else "worktree:live"
+    tmp_a, tmp_b = tmp_path / "a", tmp_path / "b"
+    tmp_a.mkdir()
+    tmp_b.mkdir()
+    monkeypatch.setenv("TMPDIR", str(tmp_b))
+    ready, release = tmp_path / "ready", tmp_path / "release"
+    child_script = """
+import os, sys, time
+from pathlib import Path
+Path(sys.argv[1]).write_text(str(os.getpid()))
+for i in range(3000):
+    if Path(sys.argv[2]).exists():
+        break
+    time.sleep(0.01)
+"""
+    script = """
+import os, sys
+from agy.adapter import AgyAdapter
+from memory_framework import leases
+from memory_framework.workspace import Workspace
+if os.environ["CRASH_DURING_FORK"] == "1":
+    leases.atomic_write_json = lambda *args, **kwargs: os._exit(17)
+ws = Workspace(sys.argv[1], framework_root=sys.argv[2], session_mode=sys.argv[3])
+AgyAdapter(ws, executable=sys.executable).run_session("all-lazy", sys.argv[4:])
+"""
+    env = dict(os.environ, TMPDIR=str(tmp_a), CRASH_DURING_FORK=str(int(crash_during_fork)), PYTHONPATH=os.pathsep.join(
+        str(REPOSITORY / d) for d in ("lib", "clients")))
+    before = _tree_snapshot(practice.memory_dir)
+    adapter = AgyAdapter(practice, session_mode=mode)
+    wrapper = subprocess.Popen([sys.executable, "-c", script, str(practice.root), str(practice.framework_root),
+                                mode, "-c", child_script, str(ready), str(release)], env=env)
+    try:
+        _wait_until(lambda: ready.exists() and ready.stat().st_size)
+        pid = int(ready.read_text())
+        if crash_during_fork:
+            assert wrapper.wait(timeout=5) == 17
+        expected = "agy:launching" if crash_during_fork else f"agy:pid={pid}"
+        _wait_until(lambda: expected in _active_client_leases(practice.root))
+        assert adapter.registrations_dir.is_relative_to(practice.memory_dir) != readonly
+        if readonly:
+            assert _tree_snapshot(practice.memory_dir) == before
+        if not crash_during_fork:
+            wrapper.kill()
+            wrapper.wait(timeout=5)
+        adapter.cleanup_registrations()
+        assert expected in _active_client_leases(practice.root)
+        with pytest.raises(ValidationError, match=expected):
+            drop_practice_worktrees(workspace, ["live"], force=True)
+        assert practice.root.exists()
+    finally:
+        release.touch()
+        if wrapper.poll() is None:
+            wrapper.kill()
+        wrapper.wait(timeout=5)
+    _wait_until(lambda: process_start_time(pid) is None)
+    adapter.cleanup_registrations()
+    assert not list(adapter.registrations_dir.glob("*.json"))
+    assert drop_practice_worktrees(workspace, ["live"], force=True)["dropped"][0]["id"] == "live"
+
+
+def test_registration_racing_drop_cannot_publish_to_removed_worktree(workspace, monkeypatch):
+    import threading
+    from agy.adapter import AgyAdapter
+    from memory_framework import leases, worktrees
+    from memory_framework.errors import ValidationError
+
+    _init_git_repo(workspace.root)
+    practice, _ = worktrees.ensure_practice_worktree(workspace, "race")
+    adapter = AgyAdapter(practice, session_mode="readonly")
+    path = adapter._new_launch_path()
+    removing, registering = threading.Event(), threading.Event()
+    real_git, real_flock = worktrees._git, leases.fcntl.flock
+
+    def gated_git(cwd, *args, **kwargs):
+        if args[:2] == ("worktree", "remove"):
+            removing.set()
+            assert registering.wait(5)
+        return real_git(cwd, *args, **kwargs)
+
+    def observed_flock(fd, operation):
+        if operation == leases.fcntl.LOCK_SH and removing.is_set():
+            registering.set()
+        return real_flock(fd, operation)
+
+    monkeypatch.setattr(worktrees, "_git", gated_git)
+    monkeypatch.setattr(leases.fcntl, "flock", observed_flock)
+    with concurrent.futures.ThreadPoolExecutor(2) as pool:
+        drop = pool.submit(worktrees.drop_practice_worktrees, workspace, ["race"], force=True)
+        assert removing.wait(5)
+        register = pool.submit(adapter._register_prompt, path, allow_readonly=True)
+        assert drop.result(timeout=10)["dropped"]
+        with pytest.raises(ValidationError, match="removed"):
+            register.result(timeout=10)
+    assert not practice.root.exists()
+    assert not list(adapter.registrations_dir.glob("*.json"))
+
+
+def test_drop_rechecks_legacy_registrations_before_removal(workspace, monkeypatch):
+    from memory_framework import worktrees
+    from memory_framework.errors import ValidationError
+    from memory_framework.leases import process_start_time
+
+    _init_git_repo(workspace.root)
+    practice, _ = worktrees.ensure_practice_worktree(workspace, "legacy")
+    real_scan = worktrees._active_client_leases
+
+    def publish_after_scan(path):
+        active = real_scan(path)
+        reg = practice.state_dir / "clients/agy/registrations/new.json"
+        if not reg.exists():
+            reg.parent.mkdir(parents=True)
+            reg.write_text(json.dumps({"pid": os.getpid(), "process_start_time": process_start_time(os.getpid())}))
+        return active
+
+    monkeypatch.setattr(worktrees, "_active_client_leases", publish_after_scan)
+    with pytest.raises(ValidationError, match="active"):
+        worktrees.drop_practice_worktrees(workspace, ["legacy"], force=True)
+    assert practice.root.exists()
+
+
+@pytest.mark.parametrize("mode", ["mainline", "readonly"])
+def test_cleanup_checks_in_bank_targets_even_when_called_directly(workspace, mode, monkeypatch):
+    from agy.adapter import AgyAdapter
+
+    adapter = AgyAdapter(workspace)
+    prompt = adapter._new_launch_path()
+    adapter._register_prompt(prompt)
+    registry = next(adapter.registrations_dir.glob("*.json"))
+    value = json.loads(registry.read_text())
+    value["process_start_time"] = "expired"
+    registry.write_text(json.dumps(value))
+    old = adapter.hook_state_root / "conversations/old.json"
+    old.parent.mkdir(parents=True)
+    old.write_text("{}")
+    os.utime(old, (1, 1))
+    if mode == "mainline":
+        (workspace.memory_dir / "FROZEN").touch()
+    else:
+        # Exercise a readonly adapter pointed at an in-bank location by a caller.
+        monkeypatch.setenv("MEMORY_MODE", "readonly")
+        monkeypatch.setattr(AgyAdapter, "hook_state_root", old.parent.parent)
+        monkeypatch.setattr(AgyAdapter, "registrations_dir", registry.parent)
+    adapter.cleanup_registrations()
+    adapter.prune_conversation_state()
+    assert old.exists() and registry.exists() and prompt.parent.is_dir()

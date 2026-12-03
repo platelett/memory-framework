@@ -41,12 +41,30 @@ def discover_workspace(explicit: Path | str | None = None, *, allow_missing: boo
         raise ValidationError(str(exc)) from exc
 
 
-def ensure_external_private_directory(path: Path) -> Path:
+def is_practice_path(workspace_root: Path) -> bool:
+    return workspace_root.parent.parts[-3:] == (".memory", "state", "worktrees")
+
+
+def external_temp_root(workspace_root: Path, *, stable: bool = False) -> Path:
+    bank = (workspace_root / ".memory").resolve()
+    # gettempdir() tests candidates by creating a file. Reject bank paths before any writes.
+    preferred = () if stable else (os.getenv("TMPDIR"), os.getenv("TEMP"), os.getenv("TMP"))
+    banks = [bank]
+    if is_practice_path(workspace_root):
+        banks.append(workspace_root.parents[2].resolve())
+    for candidate in (*preferred, "/tmp", "/var/tmp"):
+        if candidate:
+            root = Path(candidate).resolve()
+            if all(not root.is_relative_to(b) for b in banks) and root.is_dir() and os.access(root, os.W_OK | os.X_OK):
+                return root
+    raise ValidationError(f"cannot allocate readonly runtime directory outside {bank}")
+
+
+def ensure_external_private_directory(path: Path, *, base_tmp: Path) -> Path:
     """Create and verify an owner-only, symlink-free runtime directory outside a frozen/readonly bank."""
     expanded = path.expanduser()
     if not expanded.is_absolute():
         expanded = (Path.cwd() / expanded).absolute()
-    base_tmp = Path(tempfile.gettempdir()).resolve()
     try:
         rel = expanded.relative_to(base_tmp)
     except ValueError as exc:
@@ -78,20 +96,19 @@ def ensure_external_private_directory(path: Path) -> Path:
     return current
 
 
-def external_readonly_runtime_root(workspace_root: Path) -> Path:
+def external_readonly_runtime_root(workspace_root: Path, *, stable: bool = False, create: bool = True) -> Path:
     resolved_ws = workspace_root.resolve()
-    memory_root = resolved_ws / ".memory"
     digest = hashlib.sha256(str(resolved_ws).encode("utf-8")).hexdigest()[:16]
-    tmp_root = Path(tempfile.gettempdir()).resolve()
-    if tmp_root == memory_root or memory_root in tmp_root.parents:
-        fallback = Path("/tmp").resolve()
-        if fallback == memory_root or memory_root in fallback.parents:
-            raise ValidationError(
-                f"cannot allocate readonly runtime directory outside {memory_root}"
-            )
-        tmp_root = fallback
+    tmp_root = external_temp_root(resolved_ws, stable=stable)
     base = tmp_root / f"memory-framework-{os.getuid()}" / "readonly" / digest
-    return ensure_external_private_directory(base)
+    if base.resolve().is_relative_to((resolved_ws / ".memory").resolve()):
+        raise ValidationError(f"readonly runtime directory would enter the memory bank: {base}")
+    return ensure_external_private_directory(base, base_tmp=tmp_root) if create else base
+
+
+def external_launch_root(workspace_root: Path, *, create: bool = True) -> Path:
+    # Drop and stale-lease cleanup must find practice launches across caller TMPDIRs.
+    return external_readonly_runtime_root(workspace_root, stable=is_practice_path(workspace_root), create=create)
 
 
 class Workspace:
@@ -196,6 +213,13 @@ class Workspace:
             raise ValidationError(
                 f"memory session is read-only (MEMORY_MODE=readonly); refusing to {operation}"
             )
+
+    def permits_runtime_cleanup(self, *paths: Path, readonly: bool = False) -> bool:
+        if not (self.is_frozen or self.is_readonly or readonly):
+            return True
+        bank = self.memory_dir.resolve()
+        return all(not path.parent.resolve().is_relative_to(bank) and not path.resolve().is_relative_to(bank)
+                   for path in paths)
 
     def _verify_no_symlink_dir(self, directory: Path, *, create: bool) -> None:
         if os.path.lexists(directory):

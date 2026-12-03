@@ -76,7 +76,8 @@ def parse_record(path: Path, records_dir: Path) -> MemoryRecord:
         load_when=load_when,
         body=body,
         path=path.resolve(),
-        relative_path=path.resolve().relative_to(records_dir.parent.parent.resolve()).as_posix(),
+        relative_path=(records_dir.relative_to(records_dir.parent.parent)
+                       / path.resolve().relative_to(records_dir.resolve())).as_posix(),
         content_hash=content_hash,
         sharing=sharing,
         source=source,

@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Iterator
 
 from memory_framework.errors import MemoryFrameworkError, ValidationError
+from memory_framework.leases import active_process, process_start_time, registration_guard, run_registered_session
 from memory_framework.modes import (
     MEMORY_MAIN_WORKSPACE_ENV,
     MEMORY_MODE_ENV,
@@ -30,22 +31,12 @@ from memory_framework.workspace import (
     atomic_write_json,
     atomic_write_text,
     ensure_external_private_directory,
-    external_readonly_runtime_root,
+    external_launch_root,
+    external_temp_root,
 )
 
 
 PREFERENCES_VERSION = 1
-
-
-def _process_start_time(pid: int) -> str | None:
-    try:
-        source = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
-    except (OSError, UnicodeDecodeError):
-        return None
-    try:
-        return source.rsplit(")", 1)[1].split()[19]
-    except (IndexError, ValueError):
-        return None
 
 
 class ClaudeAdapter:
@@ -90,13 +81,13 @@ class ClaudeAdapter:
         return self.session_mode.is_readonly or self.workspace.is_readonly
 
     @property
-    def _external_root(self) -> Path:
-        return external_readonly_runtime_root(self.workspace.root)
+    def _external_launch_root(self) -> Path:
+        return external_launch_root(self.workspace.root)
 
     @property
     def launches_dir(self) -> Path:
         if self._use_external_runtime:
-            return self._external_root / "generated" / "clients" / self.client_id / "launches"
+            return self._external_launch_root / "generated" / "clients" / self.client_id / "launches"
         return self.workspace.generated_dir / "clients" / self.client_id / "launches"
 
     @property
@@ -110,7 +101,7 @@ class ClaudeAdapter:
     @property
     def registrations_dir(self) -> Path:
         if self._use_external_runtime:
-            return self._external_root / "state" / "clients" / self.client_id / "registrations"
+            return external_launch_root(self.workspace.root, create=False) / "state" / "clients" / self.client_id / "registrations"
         return self.workspace.state_dir / "clients" / self.client_id / "registrations"
 
     def available_tasks(self) -> dict[str, object]:
@@ -225,6 +216,10 @@ class ClaudeAdapter:
         return self.launches_dir / launch_id / "system-prompt.md"
 
     def _register_prompt(self, output: Path, *, allow_readonly: bool = False) -> None:
+        with registration_guard(self.workspace.root):
+            self._publish_prompt(output, allow_readonly=allow_readonly)
+
+    def _publish_prompt(self, output: Path, *, allow_readonly: bool) -> None:
         use_external = allow_readonly and self.session_mode.is_readonly
         if use_external:
             self.workspace.assert_compatible()
@@ -240,12 +235,12 @@ class ClaudeAdapter:
                 f"invalid Claude Code launch ID: {launch_id}"
             ) from exc
         if use_external:
-            ensure_external_private_directory(output.parent)
-            ensure_external_private_directory(self.registrations_dir)
+            ensure_external_private_directory(output.parent, base_tmp=self._external_launch_root)
+            ensure_external_private_directory(self.registrations_dir, base_tmp=self._external_launch_root)
         else:
             self.workspace.ensure_private_runtime_directory(output.parent)
             self.workspace.ensure_private_runtime_directory(self.registrations_dir)
-        start_time = _process_start_time(os.getpid())
+        start_time = process_start_time(os.getpid())
         if start_time is None:
             raise ValidationError("cannot determine wrapper process start time")
         registry = self.registrations_dir / f"{launch_id}.json"
@@ -264,30 +259,25 @@ class ClaudeAdapter:
         )
         self._leases[output.resolve()] = launch_id
 
-    def _registration_is_active(self, value: dict[str, object]) -> bool:
-        pid = value.get("pid")
-        start_time = value.get("process_start_time")
-        return (
-            isinstance(pid, int)
-            and isinstance(start_time, str)
-            and _process_start_time(pid) == start_time
-        )
-
     def _remove_registration(
         self, registry: Path, value: dict[str, object], *, force: bool
     ) -> bool:
+        if not self.workspace.permits_runtime_cleanup(registry, readonly=self.session_mode.is_readonly):
+            return False
         launch_id = value.get("launch_id")
         if not isinstance(launch_id, str) or registry.name != f"{launch_id}.json":
             return False
         if value.get("version") != 1 or value.get("uid") != os.getuid():
             return False
-        if not force and self._registration_is_active(value):
+        if active_process(registry, value, include_wrapper=not force):
             return False
         launch_directory = (self.launches_dir / launch_id).resolve()
         prompt = launch_directory / "system-prompt.md"
         if value.get("generated") != str(launch_directory) or value.get(
             "prompt"
         ) != str(prompt):
+            return False
+        if not self.workspace.permits_runtime_cleanup(launch_directory, readonly=self.session_mode.is_readonly):
             return False
         if launch_directory.parent != self.launches_dir.resolve():
             return False
@@ -296,10 +286,13 @@ class ClaudeAdapter:
             if not stat.S_ISDIR(metadata.st_mode) or metadata.st_uid != os.getuid():
                 return False
             shutil.rmtree(launch_directory)
+        registry.with_suffix(".lock").unlink(missing_ok=True)
         registry.unlink(missing_ok=True)
         return True
 
     def cleanup_registrations(self) -> None:
+        if not self.workspace.permits_runtime_cleanup(self.registrations_dir, readonly=self.session_mode.is_readonly):
+            return
         if not self.registrations_dir.exists():
             return
         for registry in sorted(self.registrations_dir.glob("*.json")):
@@ -483,6 +476,8 @@ class ClaudeAdapter:
         environment["MEMORY_WORKSPACE"] = str(self.workspace.root)
         environment["MEMORY_FRAMEWORK_ROOT"] = str(self.workspace.framework_root)
         environment[MEMORY_MODE_ENV] = self.session_mode.env_value()
+        if self._use_external_runtime:
+            environment["TMPDIR"] = str(external_temp_root(self.workspace.root))
         if self.session_mode.is_worktree and self.main_workspace_root is not None:
             environment[MEMORY_MAIN_WORKSPACE_ENV] = str(self.main_workspace_root)
         elif self.session_mode.kind == "mainline":
@@ -495,12 +490,10 @@ class ClaudeAdapter:
         else:
             environment["MEMORY_FRAMEWORK_HANDOFF"] = handoff_contract
         try:
-            return subprocess.run(
-                command,
-                env=environment,
-                cwd=self.launch_cwd,
-                check=False,
-            ).returncode
+            return run_registered_session(
+                self.registrations_dir / f"{self._leases[prompt_path.resolve()]}.json",
+                command, env=environment, cwd=self.launch_cwd,
+            )
         except OSError as exc:
             raise MemoryFrameworkError(
                 f"cannot launch Claude Code executable {self.executable!r}: {exc}"

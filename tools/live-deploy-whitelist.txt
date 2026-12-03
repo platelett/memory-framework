@@ -28,6 +28,7 @@ lib/memory_framework/config.py
 lib/memory_framework/errors.py
 lib/memory_framework/modes.py
 lib/memory_framework/models.py
+lib/memory_framework/leases.py
 lib/memory_framework/migrations.py
 lib/memory_framework/parsing.py
 lib/memory_framework/preflight.py

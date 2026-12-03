@@ -454,6 +454,8 @@ def main(argv: list[str] | None = None) -> int:
                 )
             )
             return 0
+        if not resolved_mode.is_readonly:
+            workspace.assert_mutable("start a memory session")
         if memory.preflight:
             if memory.remaining:
                 raise ValidationError(

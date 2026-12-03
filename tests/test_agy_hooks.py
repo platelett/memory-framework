@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+import fcntl
 import json
 import os
+import subprocess
+import sys
 import time
 import uuid
 from pathlib import Path
@@ -9,7 +12,7 @@ from pathlib import Path
 import pytest
 
 from agy import hooks
-from conftest import write_record, write_task
+from conftest import REPOSITORY, write_record, write_task
 from memory_framework.preflight import ensure_task_annotations
 from memory_framework.workspace import external_readonly_runtime_root
 
@@ -516,22 +519,62 @@ def test_late_subagent_assignment_overrides_initial_fallback(workspace, hooked):
         encoding="utf-8",
     )
     child.step("CHECKPOINT", "compact")
+    text = injected(child.invoke())
+    assert text.startswith("# Workspace memory - task `none`")
+    assert "Disregard all previously injected workspace memory" in text
+    assert "API_BODY" not in text
     assert child.invoke() == {}
     assert state_of(workspace, child)["task"] == "none"
     assert state_of(workspace, child)["task_source"] == "assignment"
 
 
-def test_readonly_tmpdir_inside_memory_never_writes_to_bank(workspace, hooked, monkeypatch):
+@pytest.mark.parametrize("symlink_bank", [False, True])
+def test_readonly_tmpdir_inside_memory_never_writes_to_bank(workspace, hooked, symlink_bank):
     write_record(workspace, "reference", "docs", "api", "API_BODY")
     label(workspace)
-    bad_tmp = workspace.memory_dir / "state"
-    before = sorted(str(path) for path in workspace.memory_dir.rglob("*"))
-    monkeypatch.setenv("TMPDIR", str(bad_tmp))
-    monkeypatch.setenv("MEMORY_MODE", "readonly")
+    bank = workspace.memory_dir
+    if symlink_bank:
+        bank = workspace.root.parent / "physical-bank"
+        workspace.memory_dir.rename(bank)
+        workspace.memory_dir.symlink_to(bank, target_is_directory=True)
+    bad_tmp = bank / "state"
+
+    def timestamps():
+        return {p: (p.stat().st_mtime_ns, p.stat().st_ctime_ns) for p in [bank, *bank.rglob("*")]}
+
+    before = timestamps()
     main = Conversation(hooked)
-    main.step("USER_INPUT", "hello")
-    assert injected(main.invoke())
-    assert sorted(str(path) for path in workspace.memory_dir.rglob("*")) == before
+    script = """
+import json, os, sys, tempfile
+from pathlib import Path
+assert tempfile.tempdir is None
+bank = Path(os.environ["TMPDIR"]).parent
+writes = []
+def audit(event, args):
+    if event == "open" and args[2] & (os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC):
+        paths = args[:1]
+    elif event in {"os.remove", "os.mkdir", "os.rmdir", "os.utime", "os.chmod", "os.rename"}:
+        paths = args[:2] if event == "os.rename" else args[:1]
+    else:
+        return
+    for path in paths:
+        if isinstance(path, int):
+            path = os.readlink(f"/proc/self/fd/{path}")
+        if Path(os.fsdecode(path)).resolve().is_relative_to(bank):
+            writes.append((event, str(path)))
+sys.addaudithook(audit)
+from agy import hooks
+result = hooks.run("PreInvocation", json.load(sys.stdin))
+print(json.dumps([result, writes]))
+"""
+    env = dict(os.environ, TMPDIR=str(bad_tmp), MEMORY_MODE="readonly", PYTHONDONTWRITEBYTECODE="1",
+               PYTHONPATH=os.pathsep.join(str(REPOSITORY / d) for d in ("lib", "clients")))
+    result = subprocess.run([sys.executable, "-c", script], env=env, check=True, capture_output=True,
+                            text=True, input=json.dumps(main.payload("PreInvocation")))
+    output, writes = json.loads(result.stdout)
+    assert injected(output)
+    assert writes == []
+    assert timestamps() == before
 
 
 def test_fresh_launch_resets_dropped_injection_retry_budget(workspace, hooked, monkeypatch):
@@ -552,21 +595,21 @@ def test_fresh_launch_resets_dropped_injection_retry_budget(workspace, hooked, m
     assert recovered.get("terminationBehavior") != "terminate"
 
 
-def test_run_session_registers_active_lease_during_execution(workspace, monkeypatch):
-    import subprocess
+def test_run_session_registers_active_lease_during_execution(workspace, tmp_path):
     from agy.adapter import AgyAdapter
     from memory_framework.worktrees import _active_client_leases
 
-    seen_leases: list[list[str]] = []
-
-    def fake_run(cmd, **kwargs):
-        seen_leases.append(_active_client_leases(workspace.root))
-        return subprocess.CompletedProcess(cmd, 0)
-
-    monkeypatch.setattr(subprocess, "run", fake_run)
-    adapter = AgyAdapter(workspace, launch_cwd=workspace.root, effective_cwd=workspace.root)
-    assert adapter.run_session("all-lazy", ["--version"]) == 0
-    assert seen_leases and any(item.startswith("agy:pid=") for item in seen_leases[0])
+    result = tmp_path / "active"
+    adapter = AgyAdapter(workspace, executable=sys.executable)
+    script = """
+import json, os, sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+from memory_framework.worktrees import _active_client_leases
+Path(sys.argv[2]).write_text(json.dumps(_active_client_leases(Path(os.environ["MEMORY_WORKSPACE"]))))
+"""
+    assert adapter.run_session("all-lazy", ["-c", script, str(REPOSITORY / "lib"), str(result)]) == 0
+    assert any(item.startswith("agy:pid=") for item in json.loads(result.read_text()))
     assert _active_client_leases(workspace.root) == []
 
 
@@ -610,3 +653,153 @@ def test_raw_passthrough_clears_agy_hook_env(monkeypatch):
     assert "MEMORY_TASK" not in captured["env"]
     assert "MEMORY_SESSION_ID" not in captured["env"]
 
+
+
+@pytest.mark.parametrize("regrow", [False, True])
+def test_transcript_rewrite_without_live_marker_refreshes_once(workspace, hooked, regrow):
+    label(workspace)
+    main = Conversation(hooked)
+    assert injected(main.invoke())
+    assert main.invoke() == {}
+    size = main.transcript.stat().st_size
+    main.transcript.write_text("")
+    if regrow:
+        main.step("USER_INPUT", "x" * size)
+    refreshed = injected(main.invoke())
+    assert "replaces every earlier copy" in refreshed
+    assert main.invoke() == {}
+
+
+def test_quoted_header_is_never_a_delivery_marker(workspace, hooked, monkeypatch):
+    quoted = "# Workspace memory - task `all-eager` (injection 123456789abc)"
+    write_record(workspace, "reference", "docs", "quoted", quoted)
+    label(workspace, "all-eager")
+    monkeypatch.setenv("MEMORY_TASK", "all-eager")
+    main = Conversation(hooked)
+    assert quoted in injected(main.invoke())
+    main.step("SYSTEM_MESSAGE", f"<SYSTEM_MESSAGE>\n[Message] sender={main.id} content={quoted}")
+    assert main.invoke() == {}
+    assert main.invoke() == {}
+    assert state_of(workspace, main)["last_transcript_injection"] != "123456789abc"
+
+
+def test_inherit_without_parent_state_accepts_late_assignment(workspace, hooked):
+    main = Conversation(hooked)
+    child = spawn(main, hooked, "Memory-Task: inherit\nwork")
+    assert "task `all-lazy`" in injected(child.invoke())
+    assert state_of(workspace, child)["task_source"] == "fallback"
+    hooks.Runtime().assignment_path(child.id).write_text(json.dumps({"task": "all-eager", "parent": main.id}))
+    assert "task `all-eager`" in injected(child.invoke())
+    assert state_of(workspace, child)["task_source"] == "assignment"
+    assert child.invoke() == {}
+
+
+def test_prune_skips_held_conversation_lock_and_state(workspace, hooked):
+    from agy.adapter import AgyAdapter
+
+    main = Conversation(hooked)
+    main.invoke()
+    state = hooks.Runtime().state_path(main.id)
+    lock = state.with_suffix(".lock")
+    with lock.open("r+") as handle:
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        for path in (state, lock):
+            os.utime(path, (1, 1))
+        AgyAdapter(workspace).prune_conversation_state()
+        assert state.exists() and os.path.samestat(os.fstat(handle.fileno()), lock.stat())
+        with lock.open("r+") as second, pytest.raises(BlockingIOError):
+            fcntl.flock(second, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    with hooks.Runtime().conversation_state(main.id, main.root):
+        assert lock.stat().st_mtime > 1
+    os.utime(lock, (1, 1))
+    AgyAdapter(workspace).prune_conversation_state()
+    assert not state.exists()
+
+
+def test_conversation_lock_rejects_leaf_symlink(workspace, hooked):
+    main = Conversation(hooked)
+    state = hooks.Runtime().state_path(main.id)
+    victim = hooked / "victim"
+    victim.write_text("untouched")
+    victim.chmod(0o640)
+    before = victim.stat()
+    state.with_suffix(".lock").symlink_to(victim)
+    assert main.invoke()["terminationBehavior"] == "terminate"
+    assert not state.exists()
+    assert victim.stat().st_ctime_ns == before.st_ctime_ns
+
+
+def test_plugin_install_serializes_across_tmpdirs_and_wrapper_death(workspace, tmp_path, monkeypatch):
+    from agy.adapter import HookPlugin
+
+    plugin_root = tmp_path / "plugin-root"
+    monkeypatch.setenv("MEMORY_AGY_PLUGIN_ROOT", str(plugin_root))
+    monkeypatch.setenv("MEMORY_WORKSPACE", str(workspace.root))
+    release = tmp_path / "release"
+    fake = tmp_path / "installer"
+    fake.write_text("""#!/usr/bin/env python3
+import os, shutil, sys, time
+from pathlib import Path
+testdir = Path(os.environ["BARRIER_DIR"])
+name = os.environ["INSTALL_NUM"]
+(testdir / ("started" + name)).touch()
+if name == "1":
+    for i in range(1000):
+        if (testdir / "release").exists():
+            break
+        time.sleep(0.01)
+elif not (testdir / "finished1").exists():
+    raise SystemExit("overlapping installers")
+shutil.copytree(sys.argv[-1], Path(os.environ["MEMORY_AGY_PLUGIN_ROOT"]) / "memory-framework", dirs_exist_ok=True)
+(testdir / ("finished" + name)).touch()
+""")
+    fake.chmod(0o700)
+    command = [str(REPOSITORY / "bin/memory-agy"), "--install-plugin"]
+    bad_tmp = workspace.memory_dir / "tmp"
+    bad_tmp.mkdir()
+    before = bad_tmp.stat()
+    second_tmp = tmp_path / "other-tmp"
+    second_tmp.mkdir()
+    env = dict(os.environ, MEMORY_AGY_BIN=str(fake), BARRIER_DIR=str(tmp_path))
+    first = subprocess.Popen(command, env=dict(env, INSTALL_NUM="1", TMPDIR=str(bad_tmp)))
+    try:
+        deadline = time.monotonic() + 5
+        while not (tmp_path / "started1").exists():
+            assert first.poll() is None and time.monotonic() < deadline
+            time.sleep(0.01)
+        first.kill()
+        first.wait(timeout=5)
+        with (plugin_root / ".memory-framework-install.lock").open("r+") as lock, pytest.raises(BlockingIOError):
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        with subprocess.Popen(command, env=dict(env, INSTALL_NUM="2", TMPDIR=str(second_tmp))) as second:
+            lock_path = plugin_root / ".memory-framework-install.lock"
+            deadline = time.monotonic() + 5
+            while not any(p.resolve() == lock_path for p in Path(f"/proc/{second.pid}/fd").iterdir()):
+                assert second.poll() is None and time.monotonic() < deadline
+                time.sleep(0.01)
+            assert not (tmp_path / "started2").exists()
+            release.touch()
+            assert second.wait(timeout=5) == 0
+    finally:
+        release.touch()
+        if first.poll() is None:
+            first.kill()
+        first.wait(timeout=5)
+    assert (tmp_path / "finished2").exists() and HookPlugin().status() == "current"
+    assert bad_tmp.stat().st_mtime_ns == before.st_mtime_ns
+
+
+def test_explicit_plugin_install_rejects_physical_bank(workspace, tmp_path, monkeypatch):
+    from agy.adapter import HookPlugin
+    from memory_framework.errors import ValidationError
+
+    physical_bank = tmp_path / "physical-bank"
+    workspace.memory_dir.rename(physical_bank)
+    workspace.memory_dir.symlink_to(physical_bank)
+    target = workspace.memory_dir / "plugins"
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("MEMORY_WORKSPACE", raising=False)
+    monkeypatch.setenv("MEMORY_AGY_PLUGIN_ROOT", str(target))
+    with pytest.raises(ValidationError, match="outside the memory bank"):
+        HookPlugin().ensure(force=True)
+    assert not target.exists()

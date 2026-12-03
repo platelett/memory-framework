@@ -24,6 +24,7 @@ from agy.adapter import AgyAdapter  # noqa: E402
 from claude.adapter import ClaudeAdapter  # noqa: E402
 from codex.adapter import CodexAdapter  # noqa: E402
 from memory_framework.errors import MemoryFrameworkError  # noqa: E402
+from memory_framework.leases import active_process  # noqa: E402
 from memory_framework.workspace import Workspace, discover_workspace  # noqa: E402
 
 
@@ -49,27 +50,6 @@ class CleanupReport:
     preserved_paths: int = 0
     stale_leases: int = 0
     skipped: list[str] = field(default_factory=list)
-
-
-def _process_start_time(pid: int) -> str | None:
-    try:
-        source = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
-    except (OSError, UnicodeDecodeError):
-        return None
-    try:
-        return source.rsplit(")", 1)[1].split()[19]
-    except (IndexError, ValueError):
-        return None
-
-
-def _is_active(value: dict[str, object]) -> bool:
-    pid = value.get("pid")
-    start_time = value.get("process_start_time")
-    return (
-        isinstance(pid, int)
-        and isinstance(start_time, str)
-        and _process_start_time(pid) == start_time
-    )
 
 
 def _launch_id(value: dict[str, object], registry: Path) -> str:
@@ -121,6 +101,9 @@ def _registry_values(directory: Path) -> list[tuple[Path, dict[str, object]]]:
     values: list[tuple[Path, dict[str, object]]] = []
     for registry in sorted(directory.iterdir()):
         metadata = registry.lstat()
+        if (registry.suffix == ".lock" and stat.S_ISREG(metadata.st_mode) and metadata.st_uid == os.getuid()
+                and registry.with_suffix(".json").is_file()):
+            continue
         if (
             registry.suffix != ".json"
             or not stat.S_ISREG(metadata.st_mode)
@@ -186,7 +169,7 @@ def _inspect_codex(workspace: Workspace) -> list[Lease]:
             Lease(
                 client="codex",
                 registry=registry,
-                active=_is_active(value),
+                active=active_process(registry, value) is not None,
                 generated=generated,
                 profile=profile,
                 registration=registration,
@@ -218,7 +201,7 @@ def _inspect_claude_family(workspace: Workspace, client_id: str) -> list[Lease]:
             Lease(
                 client=client_id,
                 registry=registry,
-                active=_is_active(value),
+                active=active_process(registry, value) is not None,
                 generated=generated,
                 prompt=prompt,
             )

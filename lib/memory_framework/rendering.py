@@ -23,6 +23,7 @@ from .workspace import (
     atomic_write_json,
     atomic_write_text,
     ensure_external_private_directory,
+    external_launch_root,
     json_digest,
     sha256_bytes,
 )
@@ -306,9 +307,9 @@ def render_task_view(
     if persist_output:
         if effective_mode.is_readonly:
             assert output_path is not None
-            try:
-                ensure_external_private_directory(target.parent)
-            except ValidationError:
+            if target.is_relative_to(external_launch_root(workspace.root, create=False)):
+                ensure_external_private_directory(target.parent, base_tmp=external_launch_root(workspace.root))
+            else:
                 target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
             atomic_write_text(target, content, mode=0o600)
         else:

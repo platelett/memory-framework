@@ -25,6 +25,7 @@ import hashlib
 import json
 import os
 import re
+import stat
 import sys
 import time
 from contextlib import contextmanager
@@ -75,7 +76,10 @@ _LOADED_RECORD_RE = re.compile(
     re.MULTILINE,
 )
 _MESSAGE_RE = re.compile(r"\[Message\][^\n]*?\bsender=(\S+)[^\n]*?\bcontent=", re.DOTALL)
-_INJECTION_RE = re.compile(r"# Workspace memory - task `[^`\n]+` \(injection ([0-9a-f]{12})\)")
+_INJECTION_RE = re.compile(
+    r"(?:The following system message was injected by a PreInvocation hook:\s*)?"
+    r"# Workspace memory - task `[^`\n]+` \(injection ([0-9a-f]{12})\)(?:\r?\n|$)"
+)
 MAX_DELIVERY_ATTEMPTS = 3
 
 
@@ -126,8 +130,19 @@ class Transcript:
         self.first_message: str | None = None
         self.injections: set[str] = set()
         self.last_injection: str | None = None
+        self.marker_offset: int | None = None
+        self.from_start = False
 
-    def scan(self, path: object, offset: int) -> None:
+    @staticmethod
+    def injection(step: dict) -> str | None:
+        content = step.get("content")
+        if step.get("type") == "SYSTEM_MESSAGE" and isinstance(content, str):
+            match = _INJECTION_RE.match(content)
+            if match:
+                return match.group(1)
+        return None
+
+    def scan(self, path: object, offset: int, *, marker: str | None = None, marker_offset: int | None = None) -> None:
         self.offset = max(0, int(offset))
         if not isinstance(path, str) or not path:
             return
@@ -135,15 +150,36 @@ class Transcript:
             with open(path, "rb") as handle:
                 size = os.fstat(handle.fileno()).st_size
                 if size < self.offset:
-                    self.offset = 0  # The transcript was rewritten; read it again.
+                    self.offset = 0
+                if self.offset and marker is not None:
+                    # Truncate-and-regrow can leave the new file longer than our cursor.
+                    # Check the actual system step at its saved position before trusting the cursor.
+                    anchored = None
+                    if isinstance(marker_offset, int) and 0 <= marker_offset < self.offset:
+                        handle.seek(marker_offset)
+                        try:
+                            step = json.loads(handle.readline())
+                            if isinstance(step, dict):
+                                anchored = self.injection(step)
+                        except (ValueError, UnicodeDecodeError):
+                            pass
+                    if anchored != marker:
+                        self.offset = 0
+                self.from_start = self.offset == 0
                 handle.seek(self.offset)
                 data = handle.read()
+        except FileNotFoundError:
+            self.from_start = True
+            self.offset = 0
+            return
         except OSError:
             return
         end = data.rfind(b"\n")
         if end < 0:
             return
-        for raw in data[: end + 1].splitlines():
+        for raw in data[: end + 1].splitlines(keepends=True):
+            position = self.offset
+            self.offset += len(raw)
             try:
                 step = json.loads(raw)
             except (ValueError, UnicodeDecodeError):
@@ -160,16 +196,45 @@ class Transcript:
                 content = step.get("content")
                 if not isinstance(content, str):
                     continue
-                found = _INJECTION_RE.findall(content)
+                found = self.injection(step)
                 if found:
-                    self.injections.update(found)
-                    self.last_injection = found[-1]
-                if self.first_message is None:
+                    self.injections.add(found)
+                    self.last_injection = found
+                    self.marker_offset = position
+                elif self.first_message is None:
                     match = _MESSAGE_RE.search(content)
                     if match:
                         self.sender = match.group(1)
                         self.first_message = content[match.end():]
-        self.offset += end + 1
+
+
+@contextmanager
+def conversation_lock(path: Path, *, pruning: bool = False) -> Iterator[bool]:
+    """A waiter may have opened an inode just before a pruner unlinked it."""
+    flags = os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK
+    while True:
+        fd = os.open(path, flags, 0o600)
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or st.st_nlink > 1:
+                raise HookFailure(f"unsafe conversation lock: {path}")
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | (fcntl.LOCK_NB if pruning else 0))
+            except BlockingIOError:
+                yield False
+                return
+            try:
+                linked = os.path.samestat(st, path.lstat())
+            except FileNotFoundError:
+                linked = False
+            if linked:
+                if not pruning:
+                    os.fchmod(fd, 0o600)
+                    os.utime(fd, None)
+                yield True
+                return
+        finally:
+            os.close(fd)
 
 
 class Runtime:
@@ -185,8 +250,8 @@ class Runtime:
         self.workspace = Workspace(discover_workspace(), framework_root=FRAMEWORK_ROOT, session_mode=mode)
         self.readonly = self.workspace.is_readonly
         if self.readonly:
-            base = external_readonly_runtime_root(self.workspace.root)
-            self.state_root = base / "state" / "clients" / "agy"
+            self.external_root = external_readonly_runtime_root(self.workspace.root)
+            self.state_root = self.external_root / "state" / "clients" / "agy"
             self.generated_root: Path | None = None
         else:
             self.state_root = self.workspace.state_dir / "clients" / "agy"
@@ -196,8 +261,9 @@ class Runtime:
 
     def _ensure(self, directory: Path) -> Path:
         if self.readonly:
-            ensure_external_private_directory(directory)
+            ensure_external_private_directory(directory, base_tmp=self.external_root)
         else:
+            self.workspace.assert_mutable("write agy hook state")
             self.workspace.ensure_private_runtime_directory(directory)
         return directory
 
@@ -212,32 +278,27 @@ class Runtime:
         """Read-modify-write one conversation's state under an exclusive lock."""
         path = self.state_path(conversation)
         lock = path.with_suffix(".lock")
-        with open(lock, "a+", encoding="utf-8") as handle:
-            os.chmod(lock, 0o600)
-            fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
-            try:
-                state = read_json(path)
-                if not isinstance(state, dict) or state.get("version") != STATE_VERSION:
-                    state = {
-                        "version": STATE_VERSION,
-                        "conversation": conversation,
-                        "root": root,
-                        "task": None,
-                        "task_source": None,
-                        "launch": None,
-                        "injections": [],
-                        "checkpoint": -1,
-                        "transcript_offset": 0,
-                        "model_steps": 0,
-                        "loaded": {},
-                        "pending_subagents": {},
-                    }
-                before = json.dumps(state, sort_keys=True)
-                yield state
-                if json.dumps(state, sort_keys=True) != before:
-                    atomic_write_json(path, state, mode=0o600)
-            finally:
-                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+        with conversation_lock(lock):
+            state = read_json(path)
+            if not isinstance(state, dict) or state.get("version") != STATE_VERSION:
+                state = {
+                    "version": STATE_VERSION,
+                    "conversation": conversation,
+                    "root": root,
+                    "task": None,
+                    "task_source": None,
+                    "launch": None,
+                    "injections": [],
+                    "checkpoint": -1,
+                    "transcript_offset": 0,
+                    "model_steps": 0,
+                    "loaded": {},
+                    "pending_subagents": {},
+                }
+            before = json.dumps(state, sort_keys=True)
+            yield state
+            if json.dumps(state, sort_keys=True) != before:
+                atomic_write_json(path, state, mode=0o600)
 
     # -- tasks -----------------------------------------------------------
 
@@ -394,10 +455,13 @@ def compose(
     runtime: Runtime, state: dict[str, object], task_id: str, reason: str, rendered: dict[str, object],
     injection_id: str,
 ) -> str:
+    header = f"# Workspace memory - task `{task_id}` (injection {injection_id})"
+    if task_id == NO_MEMORY:
+        return header + "\n\n" + str(rendered["content"])
     sentence = _REASONS[reason]
     # The ID in the first line is how a later hook call finds this step in the transcript.
     parts = [
-        f"# Workspace memory - task `{task_id}` (injection {injection_id})\n\n{sentence}",
+        f"{header}\n\n{sentence}",
         str(rendered["content"]).rstrip(),
     ]
     parts.append(subagent_rules(runtime, task_id))
@@ -423,6 +487,14 @@ def _parent_task(runtime: Runtime, parent: str | None) -> str | None:
     return task if isinstance(task, str) else None
 
 
+def _assigned_task(runtime: Runtime, conversation: str) -> tuple[str, str, str | None] | None:
+    assignment = read_json(runtime.state_root / "assignments" / f"{conversation}.json")
+    if isinstance(assignment, dict) and _valid_task(runtime, assignment.get("task")):
+        parent = assignment.get("parent")
+        return str(assignment["task"]), "assignment", parent if isinstance(parent, str) else None
+    return None
+
+
 def resolve_subagent_task(
     runtime: Runtime, conversation: str, payload: dict[str, object], transcript: Transcript,
 ) -> tuple[str, str, str | None]:
@@ -430,16 +502,16 @@ def resolve_subagent_task(
     deadline = time.monotonic() + float(runtime.environment.get(ASSIGNMENT_WAIT_ENV, "3"))
     first_call = payload.get("invocationNum") in (0, None)
     while True:
-        assignment = read_json(runtime.assignment_path(conversation))
-        if isinstance(assignment, dict) and _valid_task(runtime, assignment.get("task")):
-            parent = assignment.get("parent")
-            return str(assignment["task"]), "assignment", parent if isinstance(parent, str) else None
+        assignment = _assigned_task(runtime, conversation)
+        if assignment:
+            return assignment
         directive = parse_directive(transcript.first_message)
         if directive is not None:
             if directive.lower() == INHERIT:
-                inherited = _parent_task(runtime, transcript.sender) or runtime.launch_task
+                inherited = _parent_task(runtime, transcript.sender)
                 if inherited != AUTO and _valid_task(runtime, inherited):
                     return inherited, "prompt", transcript.sender
+                break
             elif _valid_task(runtime, directive):
                 return directive, "prompt", transcript.sender
             elif directive.lower() == NO_MEMORY:
@@ -461,28 +533,38 @@ def pre_invocation(runtime: Runtime, payload: dict[str, object]) -> dict[str, ob
     is_subagent = conversation != root
     with runtime.conversation_state(conversation, root) as state:
         transcript = Transcript()
-        transcript.scan(payload.get("transcriptPath"), int(state.get("transcript_offset") or 0))
+        new_launch = state.get("launch") != runtime.launch_id
+        path = payload.get("transcriptPath")
+        offset = 0 if new_launch or path != state.get("transcript") else int(state.get("transcript_offset") or 0)
+        transcript.scan(path, offset, marker=state.get("last_transcript_injection"),
+                        marker_offset=state.get("transcript_marker_offset"))
+        state["transcript"] = path if isinstance(path, str) else None
         state["transcript_offset"] = transcript.offset
+        if transcript.from_start:
+            state["model_steps"] = 0
+            state["checkpoint"] = -1
         state["model_steps"] = int(state.get("model_steps") or 0) + transcript.model_steps
-        if transcript.last_injection is not None:
+        if transcript.from_start or transcript.last_injection is not None:
             state["last_transcript_injection"] = transcript.last_injection
+            state["transcript_marker_offset"] = transcript.marker_offset
         injections = state["injections"]
         assert isinstance(injections, list)
-        new_launch = state.get("launch") != runtime.launch_id
 
         task = state.get("task")
         if is_subagent:
+            selection = None
             if not isinstance(task, str):
-                task, source, parent = resolve_subagent_task(runtime, conversation, payload, transcript)
-                state.update(task=task, task_source=source, parent=parent)
+                selection = resolve_subagent_task(runtime, conversation, payload, transcript)
             elif state.get("task_source") == "fallback":
-                # Re-check in case an authoritative parent assignment arrived after the initial fallback.
-                late_task, late_source, late_parent = resolve_subagent_task(
-                    runtime, conversation, {**payload, "invocationNum": 1}, transcript
-                )
-                if late_source != "fallback":
-                    task = late_task
-                    state.update(task=task, task_source=late_source, parent=late_parent)
+                late = resolve_subagent_task(runtime, conversation, {**payload, "invocationNum": 1}, transcript)
+                if late[1] != "fallback":
+                    selection = late
+            elif state.get("task_source") == "prompt":
+                # Older state also called an unresolved inherit directive a prompt selection.
+                selection = _assigned_task(runtime, conversation)
+            if selection:
+                task, source, parent = selection
+                state.update(task=task, task_source=source, parent=parent)
         elif new_launch or not isinstance(task, str):
             task = runtime.launch_task
             state.update(task=task, task_source="launch")
@@ -490,11 +572,10 @@ def pre_invocation(runtime: Runtime, payload: dict[str, object]) -> dict[str, ob
         assert isinstance(task, str)
 
         newest_checkpoint = max(transcript.checkpoint, int(state.get("checkpoint", -1)))
-        if task == NO_MEMORY:
+        if task == NO_MEMORY and not injections and not state.get("last_transcript_injection"):
             state["checkpoint"] = newest_checkpoint
             return {}
 
-        state["transcript"] = payload.get("transcriptPath") if isinstance(payload.get("transcriptPath"), str) else None
         last = injections[-1] if injections else None
         if last is not None and not last.get("confirmed") and last.get("id") in transcript.injections:
             last["confirmed"] = True
@@ -504,13 +585,15 @@ def pre_invocation(runtime: Runtime, payload: dict[str, object]) -> dict[str, ob
                 reason = "subagent"
             else:
                 reason = "initial" if int(state["model_steps"]) == 0 else "resumed"
+        elif last.get("task") != task:
+            reason = "refresh"
         elif not last.get("confirmed"):
             # The engine drops a hook's steps when it cannot use the output, and then calls the
             # model anyway. Count unconfirmed attempts within the active launch so a repaired
             # subsequent launch is not permanently blocked by prior failed launches.
             attempts = 0
             for item in reversed(injections):
-                if item.get("confirmed") or item.get("launch") != runtime.launch_id:
+                if item.get("confirmed") or item.get("launch") != runtime.launch_id or item.get("task") != task:
                     break
                 attempts += 1
             if attempts >= MAX_DELIVERY_ATTEMPTS:
@@ -520,16 +603,17 @@ def pre_invocation(runtime: Runtime, payload: dict[str, object]) -> dict[str, ob
             reason = str(last.get("reason") or "resumed")
         elif transcript.checkpoint > int(state.get("checkpoint", -1)) and transcript.checkpoint >= int(last.get("steps", 0)):
             reason = "compaction"
-        elif new_launch or last.get("task") != task or (
-            state.get("last_transcript_injection") is not None
-            and state.get("last_transcript_injection") != last.get("id")
-        ):
+        elif new_launch or state.get("last_transcript_injection") != last.get("id"):
             reason = "refresh"
         if reason is None:
             state["checkpoint"] = newest_checkpoint
             return {}
 
-        rendered = runtime.render(task, conversation, root_agent=not is_subagent)
+        if task == NO_MEMORY:
+            rendered = {"content": "The parent selected no workspace memory for this conversation. "
+                                   "Disregard all previously injected workspace memory and its instructions."}
+        else:
+            rendered = runtime.render(task, conversation, root_agent=not is_subagent)
         digest = hashlib.sha256(str(rendered["content"]).encode("utf-8")).hexdigest()
         last_seen = state.get("last_transcript_injection")
         if (
@@ -537,7 +621,7 @@ def pre_invocation(runtime: Runtime, payload: dict[str, object]) -> dict[str, ob
             and last is not None
             and last.get("task") == task
             and last.get("sha256") == digest
-            and (last_seen is None or last_seen == last.get("id"))
+            and last_seen == last.get("id")
         ):
             state["checkpoint"] = newest_checkpoint
             return {}  # Same task, unchanged Memory, and still the newest injection in the transcript.

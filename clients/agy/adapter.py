@@ -15,10 +15,12 @@ from pathlib import Path
 
 from claude.adapter import ClaudeAdapter
 from memory_framework.errors import MemoryFrameworkError, ValidationError
+from memory_framework.leases import run_registered_session
 from memory_framework.modes import MEMORY_MAIN_WORKSPACE_ENV, MEMORY_MODE_ENV
 from memory_framework.preflight import ANNOTATION_CLASSIFIER_INSTRUCTIONS
 from memory_framework.rendering import render_task_view
-from memory_framework.workspace import atomic_write_json, atomic_write_text
+from memory_framework.workspace import atomic_write_json, atomic_write_text, external_readonly_runtime_root, external_temp_root
+from memory_protocol import discover_workspace, read_object
 
 
 PLUGIN_NAME = "memory-framework"
@@ -37,9 +39,10 @@ def default_executable() -> str:
 class HookPlugin:
     """The installed `memory-framework` Antigravity plugin, managed natively."""
 
-    def __init__(self, executable: str | None = None):
+    def __init__(self, executable: str | None = None, *, workspace_root: Path | None = None):
         config_root = Path.home() / ".gemini" / "config"
         self.executable = executable or default_executable()
+        self.workspace_root = workspace_root or discover_workspace(allow_missing=True)
         self.plugin_root = Path(os.environ.get(
             "MEMORY_AGY_PLUGIN_ROOT", str(config_root / "plugins")
         )).expanduser().resolve()
@@ -71,6 +74,20 @@ class HookPlugin:
             return "disabled"
         return "current"
 
+    def _plugin_root_in_bank(self) -> bool:
+        if self.plugin_root.is_relative_to((self.workspace_root / ".memory").resolve()):
+            return True
+        # Explicit installs can be run from another workspace, through a symlink to the physical bank.
+        for directory in (self.plugin_root, *self.plugin_root.parents):
+            manifest = directory / "protocol.json"
+            if manifest.is_file():
+                try:
+                    if read_object(manifest).get("kind") == "bank":
+                        return True
+                except ValueError:
+                    continue
+        return False
+
     def ensure(self, *, force: bool = False) -> Path:
         """Install or refresh the hook plugin with the native plugin manager."""
         status = self.status()
@@ -81,12 +98,14 @@ class HookPlugin:
             )
         if status == "current" and not force:
             return self.path
-        lock_key = hashlib.sha256(str(self.plugin_root).encode("utf-8")).hexdigest()[:16]
-        lock_path = Path(tempfile.gettempdir()) / f"memory-agy-plugin-{os.getuid()}-{lock_key}.lock"
+        if self._plugin_root_in_bank():
+            raise ValidationError(f"agy plugin root must be outside the memory bank: {self.plugin_root}")
+        self.plugin_root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        lock_path = self.plugin_root / ".memory-framework-install.lock"
         fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), 0o600)
         try:
             st = os.fstat(fd)
-            if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid():
+            if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or st.st_nlink != 1:
                 raise MemoryFrameworkError(f"unsafe plugin install lock file: {lock_path}")
             os.fchmod(fd, 0o600)
             fcntl.flock(fd, fcntl.LOCK_EX)
@@ -105,13 +124,14 @@ class HookPlugin:
                 file=sys.stderr, flush=True,
             )
             environment = os.environ.copy()
+            environment["TMPDIR"] = str(external_temp_root(self.workspace_root))
             environment["MEMORY_AGY_ACTIVE"] = "1"
             environment.pop(HOOKS_ENV, None)
             try:
                 completed = subprocess.run(
                     [self.executable, "plugin", "install", str(PLUGIN_SOURCE)],
                     text=True, capture_output=True, env=environment, check=False,
-                    stdin=subprocess.DEVNULL, timeout=300,
+                    stdin=subprocess.DEVNULL, timeout=300, pass_fds=(fd,),
                 )
             except (OSError, subprocess.TimeoutExpired) as exc:
                 raise MemoryFrameworkError(f"cannot install the {PLUGIN_NAME} agy plugin: {exc}") from exc
@@ -128,10 +148,8 @@ class HookPlugin:
                 )
             return self.path
         finally:
-            try:
-                fcntl.flock(fd, fcntl.LOCK_UN)
-            finally:
-                os.close(fd)
+            # Closing preserves the inherited lock if the installer outlives this wrapper.
+            os.close(fd)
 
 
 # Reuse the existing prompt leases, rendering and preference implementation.
@@ -157,7 +175,7 @@ class AgyAdapter(ClaudeAdapter):
         self.agent_root = Path(os.environ.get(
             "MEMORY_AGY_AGENT_ROOT", str(Path.home() / ".gemini/config/agents")
         )).expanduser().resolve()
-        self.plugin = HookPlugin(self.executable)
+        self.plugin = HookPlugin(self.executable, workspace_root=workspace.root)
         self.launch_id: str | None = None
 
     # -- launch arguments and messages ------------------------------------
@@ -225,7 +243,7 @@ class AgyAdapter(ClaudeAdapter):
     @property
     def hook_state_root(self) -> Path:
         if self._use_external_runtime:
-            return self._external_root / "state" / "clients" / self.client_id
+            return external_readonly_runtime_root(self.workspace.root) / "state" / "clients" / self.client_id
         return self.workspace.state_dir / "clients" / self.client_id
 
     def injection_recorded(self) -> bool:
@@ -266,11 +284,14 @@ class AgyAdapter(ClaudeAdapter):
     def prune_conversation_state(self) -> None:
         """Drop hook state of conversations untouched for a long time."""
         limit = time.time() - CONVERSATION_STATE_DAYS * 86400
-        base = self._external_root if self._use_external_runtime else self.workspace.memory_dir
-        roots = [self.hook_state_root / "conversations", self.hook_state_root / "assignments"]
+        base = external_readonly_runtime_root(self.workspace.root) if self._use_external_runtime else self.workspace.memory_dir
+        conversations = self.hook_state_root / "conversations"
+        roots = [conversations, self.hook_state_root / "assignments"]
         if not self._use_external_runtime:
             roots.append(self.workspace.generated_dir / "clients" / self.client_id / "conversations")
         for root in roots:
+            if not self.workspace.permits_runtime_cleanup(root, readonly=self.session_mode.is_readonly):
+                continue
             if not self._is_safe_owned_dir_chain(base, root):
                 continue
             for entry in root.iterdir():
@@ -278,11 +299,19 @@ class AgyAdapter(ClaudeAdapter):
                     metadata = entry.lstat()
                     if metadata.st_uid != os.getuid() or metadata.st_mtime >= limit:
                         continue
-                    if stat.S_ISDIR(metadata.st_mode):
+                    if root == conversations and entry.suffix in {".json", ".lock"}:
+                        from agy.hooks import conversation_lock
+                        with conversation_lock(entry.with_suffix(".lock"), pruning=True) as acquired:
+                            if acquired:
+                                current = entry.lstat()
+                                if (stat.S_ISREG(current.st_mode) and current.st_mtime < limit
+                                        and os.path.samestat(metadata, current)):
+                                    entry.unlink()
+                    elif stat.S_ISDIR(metadata.st_mode):
                         shutil.rmtree(entry)
                     elif stat.S_ISREG(metadata.st_mode):
                         entry.unlink()
-                except OSError:
+                except (OSError, MemoryFrameworkError):
                     continue
 
     # -- annotation classifier (isolated tool-free custom agent) -----------
@@ -354,6 +383,8 @@ class AgyAdapter(ClaudeAdapter):
             if value["agy_agent"] != str(expected) or expected.parent.is_symlink():
                 return False
             path = expected
+            if not self.workspace.permits_runtime_cleanup(path, readonly=self.session_mode.is_readonly):
+                return False
             if path.exists() or path.is_symlink():
                 metadata = path.lstat()
                 if (not stat.S_ISREG(metadata.st_mode) or metadata.st_uid != os.getuid()
@@ -384,6 +415,8 @@ class AgyAdapter(ClaudeAdapter):
         environment["MEMORY_WORKSPACE"] = str(self.workspace.root)
         environment["MEMORY_FRAMEWORK_ROOT"] = str(self.workspace.framework_root)
         environment[MEMORY_MODE_ENV] = self.session_mode.env_value()
+        if self._use_external_runtime:
+            environment["TMPDIR"] = str(external_temp_root(self.workspace.root))
         if self.session_mode.is_worktree and self.main_workspace_root is not None:
             environment[MEMORY_MAIN_WORKSPACE_ENV] = str(self.main_workspace_root)
         elif self.session_mode.kind == "mainline":
@@ -415,10 +448,10 @@ class AgyAdapter(ClaudeAdapter):
         lease_path = self._new_launch_path()
         self._register_prompt(lease_path, allow_readonly=True)
         try:
-            status = subprocess.run(
-                [self.executable, *arguments],
-                cwd=self.launch_cwd, env=environment, check=False,
-            ).returncode
+            status = run_registered_session(
+                self.registrations_dir / f"{self._leases[lease_path.resolve()]}.json",
+                [self.executable, *arguments], cwd=self.launch_cwd, env=environment,
+            )
         except OSError as exc:
             raise MemoryFrameworkError(f"cannot launch Antigravity: {exc}") from exc
         finally:

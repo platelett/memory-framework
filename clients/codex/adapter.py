@@ -16,6 +16,7 @@ from typing import Iterator
 
 from base import load_handoff as load_handoff
 from memory_framework.errors import MemoryFrameworkError, ValidationError
+from memory_framework.leases import active_process, process_start_time, registration_guard, run_registered_session
 from memory_framework.modes import (
     MEMORY_MAIN_WORKSPACE_ENV,
     MEMORY_MODE_ENV,
@@ -35,22 +36,12 @@ from memory_framework.workspace import (
     atomic_write_json,
     atomic_write_text,
     ensure_external_private_directory,
-    external_readonly_runtime_root,
+    external_launch_root,
+    external_temp_root,
 )
 
 
 PREFERENCES_VERSION = 1
-
-
-def _process_start_time(pid: int) -> str | None:
-    try:
-        source = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
-    except (OSError, UnicodeDecodeError):
-        return None
-    try:
-        return source.rsplit(")", 1)[1].split()[19]
-    except (IndexError, ValueError):
-        return None
 
 
 class CodexAdapter:
@@ -98,19 +89,19 @@ class CodexAdapter:
         return self.session_mode.is_readonly or self.workspace.is_readonly
 
     @property
-    def _external_root(self) -> Path:
-        return external_readonly_runtime_root(self.workspace.root)
+    def _external_launch_root(self) -> Path:
+        return external_launch_root(self.workspace.root)
 
     @property
     def profiles_dir(self) -> Path:
         if self._use_external_runtime:
-            return self._external_root / "clients" / "codex" / "profiles"
+            return self._external_launch_root / "clients" / "codex" / "profiles"
         return self.workspace.memory_dir / "clients" / "codex" / "profiles"
 
     @property
     def launches_dir(self) -> Path:
         if self._use_external_runtime:
-            return self._external_root / "generated" / "clients" / "codex" / "launches"
+            return self._external_launch_root / "generated" / "clients" / "codex" / "launches"
         return self.workspace.generated_dir / "clients" / "codex" / "launches"
 
     @property
@@ -120,7 +111,7 @@ class CodexAdapter:
     @property
     def registrations_dir(self) -> Path:
         if self._use_external_runtime:
-            return self._external_root / "state" / "clients" / "codex" / "registrations"
+            return external_launch_root(self.workspace.root, create=False) / "state" / "clients" / "codex" / "registrations"
         return self.workspace.state_dir / "clients" / "codex" / "registrations"
 
     @property
@@ -229,6 +220,10 @@ class CodexAdapter:
         *,
         include_user_instructions: bool = True,
     ) -> tuple[str, Path]:
+        with registration_guard(self.workspace.root):
+            return self._publish_profile(key, instructions, output, include_user_instructions)
+
+    def _publish_profile(self, key: str, instructions: str, output: Path, include_user_instructions: bool) -> tuple[str, Path]:
         if self.session_mode.is_readonly and key not in {"annotation-preflight", "auto"}:
             self.workspace.assert_compatible()
         else:
@@ -250,9 +245,9 @@ class CodexAdapter:
         )
 
         if self._use_external_runtime and key not in {"annotation-preflight", "auto"}:
-            ensure_external_private_directory(self.profiles_dir)
-            ensure_external_private_directory(self.registrations_dir)
-            ensure_external_private_directory(output.parent)
+            ensure_external_private_directory(self.profiles_dir, base_tmp=self._external_launch_root)
+            ensure_external_private_directory(self.registrations_dir, base_tmp=self._external_launch_root)
+            ensure_external_private_directory(output.parent, base_tmp=self._external_launch_root)
         else:
             self._ensure_private_directory(self.profiles_dir)
             self._ensure_private_directory(self.registrations_dir)
@@ -265,7 +260,7 @@ class CodexAdapter:
             raise ValidationError(f"unique Codex profile registration already exists: {registration}")
         registration.symlink_to(profile_path.resolve())
 
-        start_time = _process_start_time(os.getpid())
+        start_time = process_start_time(os.getpid())
         if start_time is None:
             registration.unlink(missing_ok=True)
             profile_path.unlink(missing_ok=True)
@@ -289,20 +284,13 @@ class CodexAdapter:
         self._leases[profile_name] = launch_id
         return profile_name, profile_path
 
-    def _registration_is_active(self, value: dict[str, object]) -> bool:
-        pid = value.get("pid")
-        start_time = value.get("process_start_time")
-        return (
-            isinstance(pid, int)
-            and isinstance(start_time, str)
-            and _process_start_time(pid) == start_time
-        )
-
     def _remove_registration(self, registry: Path, value: dict[str, object], *, force: bool) -> bool:
+        if not self.workspace.permits_runtime_cleanup(registry, readonly=self.session_mode.is_readonly):
+            return False
         launch_id = value.get("launch_id")
         if not isinstance(launch_id, str) or registry.name != f"{launch_id}.json":
             return False
-        if value.get("uid") != os.getuid() or (not force and self._registration_is_active(value)):
+        if value.get("uid") != os.getuid() or active_process(registry, value, include_wrapper=not force):
             return False
         expected_profile = self.profiles_dir / f"{launch_id}.config.toml"
         registration_value = value.get("registration")
@@ -322,6 +310,12 @@ class CodexAdapter:
             return False
         if not stat.S_ISDIR(registration_parent.st_mode) or registration_parent.st_uid != os.getuid():
             return False
+        generated = Path(str(value.get("generated", ""))).resolve()
+        if generated.parent != self.launches_dir.resolve():
+            return False
+        if not self.workspace.permits_runtime_cleanup(expected_registration, expected_profile, generated,
+                                                     readonly=self.session_mode.is_readonly):
+            return False
         if os.path.lexists(expected_registration):
             if not expected_registration.is_symlink():
                 return False
@@ -329,18 +323,15 @@ class CodexAdapter:
                 return False
             expected_registration.unlink()
         expected_profile.unlink(missing_ok=True)
-        generated = Path(str(value.get("generated", ""))).resolve()
-        generated_root = self.launches_dir.resolve()
-        try:
-            generated.relative_to(generated_root)
-        except ValueError:
-            return False
         if generated.exists():
             shutil.rmtree(generated)
+        registry.with_suffix(".lock").unlink(missing_ok=True)
         registry.unlink(missing_ok=True)
         return True
 
     def cleanup_registrations(self) -> None:
+        if not self.workspace.permits_runtime_cleanup(self.registrations_dir, readonly=self.session_mode.is_readonly):
+            return
         if not self.registrations_dir.exists():
             return
         for registry in sorted(self.registrations_dir.glob("*.json")):
@@ -444,6 +435,8 @@ class CodexAdapter:
         environment["MEMORY_WORKSPACE"] = str(self.workspace.root)
         environment["MEMORY_FRAMEWORK_ROOT"] = str(self.workspace.framework_root)
         environment[MEMORY_MODE_ENV] = self.session_mode.env_value()
+        if self._use_external_runtime:
+            environment["TMPDIR"] = str(external_temp_root(self.workspace.root))
         if self.session_mode.is_worktree and self.main_workspace_root is not None:
             environment[MEMORY_MAIN_WORKSPACE_ENV] = str(self.main_workspace_root)
         elif self.session_mode.kind == "mainline":
@@ -631,6 +624,8 @@ class CodexAdapter:
         environment["MEMORY_WORKSPACE"] = str(self.workspace.root)
         environment["MEMORY_FRAMEWORK_ROOT"] = str(self.workspace.framework_root)
         environment[MEMORY_MODE_ENV] = self.session_mode.env_value()
+        if self._use_external_runtime:
+            environment["TMPDIR"] = str(external_temp_root(self.workspace.root))
         if self.session_mode.is_worktree and self.main_workspace_root is not None:
             environment[MEMORY_MAIN_WORKSPACE_ENV] = str(self.main_workspace_root)
         elif self.session_mode.kind == "mainline":
@@ -641,12 +636,10 @@ class CodexAdapter:
         else:
             environment["MEMORY_FRAMEWORK_HANDOFF"] = handoff_contract
         try:
-            return subprocess.run(
-                command,
-                env=environment,
-                cwd=self.launch_cwd,
-                check=False,
-            ).returncode
+            return run_registered_session(
+                self.registrations_dir / f"{self._leases[profile_name]}.json",
+                command, env=environment, cwd=self.launch_cwd,
+            )
         except OSError as exc:
             raise MemoryFrameworkError(
                 f"cannot launch Codex executable {self.executable!r}: {exc}"
@@ -660,6 +653,8 @@ class CodexAdapter:
         environment["MEMORY_WORKSPACE"] = str(self.workspace.root)
         environment["MEMORY_FRAMEWORK_ROOT"] = str(self.workspace.framework_root)
         environment[MEMORY_MODE_ENV] = self.session_mode.env_value()
+        if self._use_external_runtime:
+            environment["TMPDIR"] = str(external_temp_root(self.workspace.root))
         if self.session_mode.is_worktree and self.main_workspace_root is not None:
             environment[MEMORY_MAIN_WORKSPACE_ENV] = str(self.main_workspace_root)
         elif self.session_mode.kind == "mainline":
