@@ -187,6 +187,40 @@ def _cmd_publish(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_profiles(args: argparse.Namespace) -> int:
+    frozen = active_frozen_manifest(args.frozen_manifest)
+    ws = None if (frozen is not None and not args.workspace) else _default_workspace(args.workspace)
+    manifest = load_published_manifest(
+        repo_root=ws,
+        shared_only=(frozen is not None),
+        frozen=frozen,
+    )
+    items = []
+    for pid, pinfo in sorted((manifest.get("profiles") or {}).items()):
+        if frozen is not None and pid not in frozen.allowed_profiles:
+            continue
+        items.append(
+            {
+                "id": pid,
+                "title": str(pinfo["profile"]["title"]),
+                "built_in": bool(pinfo["profile"].get("built_in", False)),
+                "stale": len(pinfo.get("stale_entries") or []),
+            }
+        )
+    out = {
+        "api_version": API_VERSION,
+        "workspace": str(ws) if ws else str(frozen.snapshot_dir.parent),
+        "store": manifest["store"],
+        "profiles": items,
+    }
+    if args.json:
+        _print_json(out)
+    else:
+        for it in items:
+            print(f"{it['id']}\t{it['title']}")
+    return 0
+
+
 def _cmd_export(args: argparse.Namespace) -> int:
     frozen = active_frozen_manifest(args.frozen_manifest)
     ws = _default_workspace(args.workspace)
@@ -394,6 +428,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_pub.add_argument("--no-cites", action="store_true")
     p_pub.add_argument("--json", action="store_true")
     p_pub.set_defaults(func=_cmd_publish)
+
+    p_prof = sub.add_parser("profiles", help="List available profiles (versioned --json API)")
+    p_prof.add_argument("--workspace", default=None)
+    p_prof.add_argument("--json", action="store_true")
+    p_prof.set_defaults(func=_cmd_profiles)
 
     p_exp = sub.add_parser("export", help="Structured JSON export for archdb and tooling")
     p_exp.add_argument("--workspace", default=None)
