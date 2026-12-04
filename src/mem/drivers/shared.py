@@ -13,7 +13,7 @@ from typing import Any
 from mem import API_VERSION
 from mem.core.errors import FrozenPolicyError, LookupError, PublishError
 from mem.core.model import Entry, Profile, ResolvedEntry, ResolvedView
-from mem.core.render import render_entry_detail, render_view_markdown
+from mem.core.render import render_delta_markdown, render_entry_detail, render_view_markdown
 from mem.core.resolver import lookup_entries
 from mem.store.loader import FrozenManifest
 from mem.store.publish import load_published_manifest, manifest_entries
@@ -139,6 +139,8 @@ def render_profile_payload(
     get_prefix = (
         f"mem --frozen-manifest {frozen.path} get{ctx_flags}"
         if frozen is not None
+        else f"mem get --workspace {Path(repo_root).resolve()}{ctx_flags}"
+        if (repo_root is not None and conversation_id)
         else f"mem get --workspace {Path(repo_root).resolve()} --snapshot {snap_sha}{ctx_flags}"
         if repo_root is not None
         else f"mem get --snapshot {snap_sha}{ctx_flags}"
@@ -180,6 +182,64 @@ def render_profile_payload(
             }
             for r in visible_entries
         ],
+    }
+
+
+def render_delta_payload(
+    *,
+    repo_root: Path | str,
+    profile: str,
+    old_snapshot_sha: str,
+    new_snapshot_sha: str,
+    state_base: Path | None = None,
+    injection_id: str | None = None,
+    conversation_id: str | None = None,
+    generation_id: str | None = None,
+) -> dict[str, Any]:
+    """Compute a minimal delta markdown between `old_snapshot_sha` and `new_snapshot_sha` for `profile`."""
+    old_manifest = load_published_manifest(
+        repo_root=repo_root,
+        snapshot_sha=old_snapshot_sha,
+        shared_only=False,
+        state_base=state_base,
+    )
+    new_manifest = load_published_manifest(
+        repo_root=repo_root,
+        snapshot_sha=new_snapshot_sha,
+        shared_only=False,
+        state_base=state_base,
+    )
+    old_view = _view_from_manifest(old_manifest, profile)
+    new_view = _view_from_manifest(new_manifest, profile)
+    if new_view.stale_entries:
+        raise PublishError(
+            f"Profile {profile!r} has {len(new_view.stale_entries)} stale binding(s) in {new_snapshot_sha[:12]}"
+        )
+    ws_resolved = Path(repo_root).expanduser().resolve()
+    cmd_parts = ["mem", "get", "--workspace", str(ws_resolved)]
+    if conversation_id:
+        cmd_parts.extend(["--conversation-id", conversation_id])
+    else:
+        cmd_parts.extend(["--snapshot", new_snapshot_sha])
+    if generation_id:
+        cmd_parts.extend(["--generation-id", generation_id])
+    delta_md = render_delta_markdown(
+        old_view,
+        new_view,
+        old_snapshot_sha=old_snapshot_sha,
+        new_snapshot_sha=new_snapshot_sha,
+        old_write_confirmation=str(old_manifest.get("write_confirmation") or "confirm-structural"),
+        new_write_confirmation=str(new_manifest.get("write_confirmation") or "confirm-structural"),
+        get_cmd_prefix=" ".join(cmd_parts),
+        injection_id=injection_id,
+    )
+    return {
+        "api_version": API_VERSION,
+        "store": new_view.store,
+        "profile": new_view.profile.id,
+        "old_snapshot_sha": old_snapshot_sha,
+        "new_snapshot_sha": new_snapshot_sha,
+        "markdown": delta_md,
     }
 
 
@@ -287,14 +347,30 @@ def execute_get(
     frozen: FrozenManifest | None = None,
 ) -> dict[str, Any]:
     """Execute `mem get` against an immutable snapshot with fail-closed frozen visibility (P0-3, P1-4)."""
+    eff_snap = snapshot_sha
+    cid = conversation_id or os.environ.get("MEM_CONVERSATION_ID", "").strip() or os.environ.get("ANTIGRAVITY_CONVERSATION_ID", "").strip()
+    if frozen is None and not eff_snap and cid:
+        # Resolve active conversation's pinned snapshot so silent advances stay consistent without breaking after GC (P1!)
+        safe_cid = hashlib.sha256(cid.encode("utf-8")).hexdigest()[:24]
+        from mem.store.runtime import state_root
+        cpath = (state_base or state_root()) / "agy_conversations" / f"{safe_cid}.json"
+        if cpath.is_file():
+            try:
+                cobj = json.loads(cpath.read_text(encoding="utf-8"))
+                c_ws = cobj.get("workspace")
+                if isinstance(cobj.get("snapshot_sha"), str) and cobj["snapshot_sha"]:
+                    if repo_root is None or not c_ws or Path(c_ws).resolve() == Path(repo_root).expanduser().resolve():
+                        eff_snap = cobj["snapshot_sha"]
+            except Exception:
+                pass
     manifest = load_published_manifest(
         repo_root=repo_root,
-        snapshot_sha=snapshot_sha,
+        snapshot_sha=eff_snap,
         shared_only=(frozen is not None),
         state_base=state_base,
         frozen=frozen,
     )
-    snap_sha = str(manifest.get("snapshot_sha") or snapshot_sha or "unknown")
+    snap_sha = str(manifest.get("snapshot_sha") or eff_snap or "unknown")
     entries = visible_entries_for_profile(manifest, profile=profile, frozen=frozen)
 
     matched, misses = lookup_entries(entries, queries)
@@ -305,7 +381,6 @@ def execute_get(
         {"short_key": e.short_key, "uri": e.uri, "title": e.title}
         for e in matched
     ]
-    cid = conversation_id or os.environ.get("MEM_CONVERSATION_ID", "").strip()
     gid = generation_id or os.environ.get("MEM_GENERATION_ID", "").strip() or snap_sha[:12]
     if cid:
         record_get_receipt(

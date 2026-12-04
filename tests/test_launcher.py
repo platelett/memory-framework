@@ -206,23 +206,25 @@ def test_agy_resume_reconciles_new_launch_nonce(tmp_path: Path) -> None:
     msg1 = resp1["injectSteps"][0]["systemMessage"]["systemMessage"]
     assert "profile `all-lazy`" in msg1
 
-    # Resume same conversation with freshly selected `op-dev` -> MUST switch & re-inject!
+    # Resume same conversation with EXPLICIT `--profile op-dev` -> MUST switch & re-inject!
     env2 = {
         "MEM_AGY_HOOKS": "1",
         "MEM_WORKSPACE": str(repo),
         "MEM_PROFILE": "op-dev",
         "MEM_LAUNCH_NONCE": "nonce-2",
+        "MEM_EXPLICIT_PROFILE": "1",
     }
     resp2 = handle_agy_hook("PreInvocation", {"conversationId": "conv-r1", "transcript_text": msg1}, env=env2, state_base=state)
     msg2 = resp2["injectSteps"][0]["systemMessage"]["systemMessage"]
     assert "profile `op-dev`" in msg2
 
-    # Resume same conversation with `none` -> MUST reconcile to none & emit {}!
+    # Resume same conversation with EXPLICIT `--profile none` -> MUST reconcile to none & emit {}!
     env3 = {
         "MEM_AGY_HOOKS": "1",
         "MEM_WORKSPACE": str(repo),
         "MEM_PROFILE": "none",
         "MEM_LAUNCH_NONCE": "nonce-3",
+        "MEM_EXPLICIT_PROFILE": "1",
     }
     resp3 = handle_agy_hook("PreInvocation", {"conversationId": "conv-r1", "transcript_text": msg2}, env=env3, state_base=state)
     assert resp3 == {}

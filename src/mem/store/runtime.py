@@ -175,6 +175,15 @@ def pin_session_snapshot(
         return pin_path
 
 
+def unpin_session_snapshot(session_id: str, *, repo_root: Path | None = None, base: Path | None = None) -> None:
+    """Remove a session's pin record cleanly under GC lock (e.g. when switching to profile `none`)."""
+    with state_lock("gc_snapshots", base=base):
+        safe_sid = hashlib.sha256(session_id.encode("utf-8")).hexdigest()[:24]
+        (pins_dir(base) / f"{safe_sid}.json").unlink(missing_ok=True)
+        if repo_root is not None:
+            (leases_dir(repo_root, base) / f"{safe_sid}.json").unlink(missing_ok=True)
+
+
 def refresh_session_pin(session_id: str, *, base: Path | None = None) -> bool:
     """Refresh remote/local pin heartbeat timestamp under GC lock."""
     with state_lock("gc_snapshots", base=base):
@@ -210,6 +219,94 @@ def active_pinned_snapshots(base: Path | None = None) -> set[str]:
         else:
             p.unlink(missing_ok=True)
     return alive
+
+
+def record_publish_provenance(
+    *,
+    repo_root: Path,
+    from_sha: str | None,
+    to_sha: str,
+    conversation_id: str | None,
+    base: Path | None = None,
+) -> None:
+    """Append a bounded publish transition entry (caller holds `gc_snapshots` lock)."""
+    if not to_sha or from_sha == to_sha:
+        return
+    p = (base or state_root()) / "publish_provenance.json"
+    records: list[dict[str, Any]] = []
+    if p.is_file():
+        try:
+            loaded = json.loads(p.read_text(encoding="utf-8"))
+            if isinstance(loaded, list):
+                records = loaded
+        except Exception:
+            records = []
+    records.append(
+        {
+            "checkout_id": checkout_id_for(repo_root),
+            "from_sha": from_sha,
+            "to_sha": to_sha,
+            "conversation_id": (conversation_id or "").strip() or None,
+            "ts": time.time(),
+        }
+    )
+    if len(records) > 256:
+        records = records[-256:]
+    atomic_write_json(p, records, mode=0o600)
+
+
+def is_self_authored_transition(
+    *,
+    repo_root: Path,
+    from_sha: str,
+    to_sha: str,
+    conversation_id: str,
+    min_ts: float = 0.0,
+    base: Path | None = None,
+) -> bool:
+    """Return True iff every published transition from `from_sha` to `to_sha` (since `min_ts`) was authored by `conversation_id`."""
+    cid = (conversation_id or "").strip()
+    if not cid or not from_sha or not to_sha or from_sha == to_sha:
+        return False
+    p = (base or state_root()) / "publish_provenance.json"
+    if not p.is_file():
+        return False
+    try:
+        loaded = json.loads(p.read_text(encoding="utf-8"))
+    except Exception:
+        return False
+    if not isinstance(loaded, list):
+        return False
+
+    ck = checkout_id_for(repo_root)
+    rel = [
+        r for r in loaded
+        if isinstance(r, dict) and r.get("checkout_id") == ck and float(r.get("ts") or 0.0) >= min_ts
+    ]
+    end_idx = -1
+    for i in range(len(rel) - 1, -1, -1):
+        if rel[i].get("to_sha") == to_sha:
+            end_idx = i
+            break
+    if end_idx < 0:
+        return False
+
+    cur = to_sha
+    steps = 0
+    for i in range(end_idx, -1, -1):
+        rec = rel[i]
+        if rec.get("to_sha") != cur:
+            continue
+        if rec.get("conversation_id") != cid:
+            return False
+        prev = rec.get("from_sha")
+        steps += 1
+        if prev == from_sha:
+            return True
+        if not prev or steps >= 64:
+            return False
+        cur = str(prev)
+    return False
 
 
 def record_get_receipt(

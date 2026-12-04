@@ -79,6 +79,7 @@ STALE_SESSION_ENV_KEYS = (
     "MEM_AGY_HOOKS",
     "MEM_CONVERSATION_ID",
     "MEM_LAUNCH_NONCE",
+    "MEM_EXPLICIT_PROFILE",
     "MEM_OWNER_PID",
     "MEMORY_AGY_HOOKS",
     "MEMORY_FRAMEWORK_ROOT",
@@ -1279,6 +1280,8 @@ def run_client_launcher(client: str, argv: list[str] | None = None) -> int:
         env["MEM_AGY_HOOKS"] = "1"
         env["MEM_OWNER_PID"] = str(os.getpid())
         env["MEM_LAUNCH_NONCE"] = uuid.uuid4().hex
+        if explicit_profile is not None:
+            env["MEM_EXPLICIT_PROFILE"] = "1"
         os.execvpe(client_bin, [client_bin, *remaining], env)
 
     instructions = str(payload.get("instructions") or "")

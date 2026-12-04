@@ -38,9 +38,32 @@ from mem.store.publish import (
 from mem.store.runtime import refresh_session_pin
 
 
-def _default_workspace(arg_ws: str | None) -> Path:
-    raw = arg_ws or os.environ.get("MEM_WORKSPACE") or "."
-    return Path(raw).expanduser().resolve()
+def _default_workspace(arg_ws: str | None, *, allow_workspace_toml: bool = False) -> Path:
+    if arg_ws:
+        return Path(arg_ws).expanduser().resolve()
+    cur = Path.cwd().resolve()
+    for cand in (cur, *cur.parents):
+        if (cand / ".memory" / "memory.toml").is_file():
+            return cand
+        if allow_workspace_toml and (cand / "workspace.toml").is_file():
+            return cand
+    # Check active agy conversation's preserved workspace before falling back to launcher MEM_WORKSPACE (P1!)
+    cid = (os.environ.get("MEM_CONVERSATION_ID") or os.environ.get("ANTIGRAVITY_CONVERSATION_ID") or "").strip()
+    if cid and not allow_workspace_toml:
+        from mem.store.runtime import state_root
+        safe_cid = hashlib.sha256(cid.encode("utf-8")).hexdigest()[:24]
+        cpath = state_root() / "agy_conversations" / f"{safe_cid}.json"
+        if cpath.is_file():
+            try:
+                cws = json.loads(cpath.read_text(encoding="utf-8")).get("workspace")
+                if isinstance(cws, str) and cws.strip() and (Path(cws) / ".memory" / "memory.toml").is_file():
+                    return Path(cws).expanduser().resolve()
+            except Exception:
+                pass
+    env_ws = os.environ.get("MEM_WORKSPACE", "").strip()
+    if env_ws:
+        return Path(env_ws).expanduser().resolve()
+    return cur
 
 
 def _print_json(data: Any) -> None:
@@ -359,7 +382,7 @@ def _cmd_workspace_status(args: argparse.Namespace) -> int:
     frozen = _active_frozen(args)
     if frozen is not None:
         raise FrozenPolicyError("`mem workspace status` is forbidden under --frozen-manifest")
-    root = _default_workspace(args.workspace)
+    root = _default_workspace(args.workspace, allow_workspace_toml=True)
     wdata = load_workspace_manifest(root)
     members_report: list[dict[str, Any]] = []
     for rel in wdata["members"]:

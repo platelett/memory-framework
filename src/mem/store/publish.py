@@ -22,7 +22,13 @@ from mem.core.resolver import builtin_profile, resolve_profile_view
 
 from .io import atomic_write_json, atomic_write_text
 from .loader import FrozenManifest, LoadedStoreGraph, load_store_graph
-from .runtime import active_pinned_snapshots, checkout_dir, snapshots_dir, state_lock
+from .runtime import (
+    active_pinned_snapshots,
+    checkout_dir,
+    record_publish_provenance,
+    snapshots_dir,
+    state_lock,
+)
 
 RETIRED_SNAPSHOTS_KEEP = 8
 
@@ -280,14 +286,41 @@ def publish_store_snapshots(
     full_payload = _build_snapshot_payload(full_graph, include_local=True)
 
     with state_lock("gc_snapshots", base=state_base):
+        cur_link = cdir / "current"
+        prev_full_sha: str | None = None
+        if cur_link.is_symlink():
+            try:
+                prev_full_sha = cur_link.resolve().name
+            except OSError:
+                prev_full_sha = None
+
         shared_sha, _ = _materialize_snapshot(shared_payload, dest_parent=sdir)
         full_sha, _ = _materialize_snapshot(full_payload, dest_parent=sdir)
 
+        # Record provenance BEFORE swapping symlinks so a mid-crash never leaves an unlogged swap masking an earlier self-edit (P1!)
+        actor_conv = (
+            os.environ.get("MEM_CONVERSATION_ID")
+            or os.environ.get("ANTIGRAVITY_CONVERSATION_ID")
+            or ""
+        ).strip() or None
+        record_publish_provenance(
+            repo_root=root,
+            from_sha=prev_full_sha,
+            to_sha=full_sha,
+            conversation_id=actor_conv,
+            base=state_base,
+        )
+
         _atomic_symlink(f"../../snapshots/{shared_sha}", cdir / "current-shared")
-        _atomic_symlink(f"../../snapshots/{full_sha}", cdir / "current")
+        _atomic_symlink(f"../../snapshots/{full_sha}", cur_link)
 
         pdir = cdir / "profiles"
         pdir.mkdir(parents=True, exist_ok=True)
+        valid_safe_pids = {pid.replace(":", "__") for pid in full_payload["profiles"].keys()}
+        # Prune symlinks for deleted profiles so removed profiles cannot remain injectable or block GC (P2!)
+        for existing_link in list(pdir.iterdir()):
+            if existing_link.name not in valid_safe_pids:
+                existing_link.unlink(missing_ok=True)
         for pid, pinfo in full_payload["profiles"].items():
             if not pinfo["stale_entries"]:
                 safe_pid = pid.replace(":", "__")
@@ -377,6 +410,38 @@ def load_published_manifest(
     pub = publish_store_snapshots(root, state_base=state_base, validate_cites=False)
     sha = pub["shared_snapshot_sha"] if shared_only else pub["full_snapshot_sha"]
     return load_published_manifest(snapshot_sha=sha, state_base=state_base)
+
+
+def latest_profile_snapshot_sha(
+    repo_root: Path | str,
+    profile: str,
+    *,
+    state_base: Path | None = None,
+) -> str | None:
+    """Return the latest published fresh snapshot SHA containing `profile` (returns None if profile was deleted)."""
+    root = Path(repo_root).expanduser().resolve()
+    cdir = checkout_dir(root, state_base)
+    safe_pid = profile.replace(":", "__")
+    plink = cdir / "profiles" / safe_pid
+    if plink.is_symlink():
+        try:
+            target = plink.resolve()
+            if (target / "manifest.json").is_file():
+                return target.name
+        except OSError:
+            pass
+    cur = cdir / "current"
+    if cur.is_symlink():
+        try:
+            target = cur.resolve()
+            mpath = target / "manifest.json"
+            if mpath.is_file():
+                mdata = json.loads(mpath.read_text(encoding="utf-8"))
+                if profile in (mdata.get("profiles") or {}):
+                    return target.name
+        except (OSError, ValueError):
+            pass
+    return None
 
 
 def manifest_entries(manifest: dict[str, Any]) -> list[Entry]:
