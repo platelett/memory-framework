@@ -20,7 +20,6 @@ from mem.drivers.shared import (
     render_profile_payload,
     visible_entries_for_profile,
 )
-from mem.engine.migrate import migrate_v3_to_v4
 from mem.engine.promote import promote_entry
 from mem.engine.sync import publish_bindings
 from mem.engine.validate import check_store
@@ -48,8 +47,15 @@ def _print_json(data: Any) -> None:
     print(json.dumps(data, indent=2, ensure_ascii=False))
 
 
+def _active_frozen(args: argparse.Namespace):
+    return active_frozen_manifest(
+        args.frozen_manifest,
+        expected_outer_sha256=getattr(args, "frozen_sha256", None),
+    )
+
+
 def _cmd_prepare(args: argparse.Namespace) -> int:
-    frozen = active_frozen_manifest(args.frozen_manifest)
+    frozen = _active_frozen(args)
     ws = None if (frozen is not None and not args.workspace) else _default_workspace(args.workspace)
     owner_pid = args.owner_pid if args.owner_pid is not None else os.getppid()
     res = prepare_session_payload(
@@ -69,7 +75,7 @@ def _cmd_prepare(args: argparse.Namespace) -> int:
 
 
 def _cmd_render(args: argparse.Namespace) -> int:
-    frozen = active_frozen_manifest(args.frozen_manifest)
+    frozen = _active_frozen(args)
     if frozen is not None and args.output:
         raise FrozenPolicyError("`mem render --output` is forbidden under --frozen-manifest (stdout only)")
     ws = None if (frozen is not None and not args.workspace) else _default_workspace(args.workspace)
@@ -91,7 +97,7 @@ def _cmd_render(args: argparse.Namespace) -> int:
 
 
 def _cmd_get(args: argparse.Namespace) -> int:
-    frozen = active_frozen_manifest(args.frozen_manifest)
+    frozen = _active_frozen(args)
     ws = None if (frozen is not None and not args.workspace) else _default_workspace(args.workspace)
     queries = list(args.queries)
     if args.stdin:
@@ -117,7 +123,7 @@ def _cmd_get(args: argparse.Namespace) -> int:
 
 
 def _cmd_find(args: argparse.Namespace) -> int:
-    frozen = active_frozen_manifest(args.frozen_manifest)
+    frozen = _active_frozen(args)
     ws = None if (frozen is not None and not args.workspace) else _default_workspace(args.workspace)
     manifest = load_published_manifest(
         repo_root=ws,
@@ -153,7 +159,7 @@ def _cmd_find(args: argparse.Namespace) -> int:
 
 
 def _cmd_check(args: argparse.Namespace) -> int:
-    frozen = active_frozen_manifest(args.frozen_manifest)
+    frozen = _active_frozen(args)
     if frozen is not None:
         raise FrozenPolicyError("`mem check` requires live store access and is forbidden under --frozen-manifest")
     ws = _default_workspace(args.workspace)
@@ -181,7 +187,7 @@ def _cmd_check(args: argparse.Namespace) -> int:
 
 
 def _cmd_publish(args: argparse.Namespace) -> int:
-    frozen = active_frozen_manifest(args.frozen_manifest)
+    frozen = _active_frozen(args)
     ws = _default_workspace(args.workspace)
     res = publish_bindings(
         ws,
@@ -203,7 +209,7 @@ def _cmd_publish(args: argparse.Namespace) -> int:
 
 
 def _cmd_profiles(args: argparse.Namespace) -> int:
-    frozen = active_frozen_manifest(args.frozen_manifest)
+    frozen = _active_frozen(args)
     ws = None if (frozen is not None and not args.workspace) else _default_workspace(args.workspace)
     manifest = load_published_manifest(
         repo_root=ws,
@@ -237,7 +243,7 @@ def _cmd_profiles(args: argparse.Namespace) -> int:
 
 
 def _cmd_export(args: argparse.Namespace) -> int:
-    frozen = active_frozen_manifest(args.frozen_manifest)
+    frozen = _active_frozen(args)
     if frozen is not None:
         # Under frozen manifest, serve STRICTLY from verified frozen snapshot (never reopen live repos! P0-3)
         manifest = load_published_manifest(frozen=frozen)
@@ -276,27 +282,8 @@ def _cmd_export(args: argparse.Namespace) -> int:
     return 0
 
 
-def _cmd_migrate(args: argparse.Namespace) -> int:
-    frozen = active_frozen_manifest(args.frozen_manifest)
-    if frozen is not None:
-        raise FrozenPolicyError("`mem migrate` is forbidden under --frozen-manifest")
-    scope_map = None
-    if args.scope_map:
-        scope_map = json.loads(Path(args.scope_map).read_text(encoding="utf-8"))
-    res = migrate_v3_to_v4(
-        args.from_v3,
-        args.to,
-        store_id=args.store,
-        scope_map=scope_map,
-        backup_local_dir=args.backup_local,
-        in_place_allowed=args.in_place,
-    )
-    _print_json(res)
-    return 0
-
-
 def _cmd_promote(args: argparse.Namespace) -> int:
-    frozen = active_frozen_manifest(args.frozen_manifest)
+    frozen = _active_frozen(args)
     res = promote_entry(
         src_root=args.src,
         dst_root=args.dst,
@@ -314,7 +301,7 @@ def _cmd_promote(args: argparse.Namespace) -> int:
 
 
 def _cmd_freeze(args: argparse.Namespace) -> int:
-    frozen = active_frozen_manifest(args.frozen_manifest)
+    frozen = _active_frozen(args)
     if frozen is not None:
         raise FrozenPolicyError("`mem freeze` is forbidden under an existing --frozen-manifest")
     ws = _default_workspace(args.workspace)
@@ -369,7 +356,7 @@ def _cmd_freeze(args: argparse.Namespace) -> int:
 
 
 def _cmd_workspace_status(args: argparse.Namespace) -> int:
-    frozen = active_frozen_manifest(args.frozen_manifest)
+    frozen = _active_frozen(args)
     if frozen is not None:
         raise FrozenPolicyError("`mem workspace status` is forbidden under --frozen-manifest")
     root = _default_workspace(args.workspace)
@@ -429,7 +416,7 @@ def _cmd_heartbeat(args: argparse.Namespace) -> int:
 
 
 def _cmd_hook(args: argparse.Namespace) -> int:
-    frozen = active_frozen_manifest(args.frozen_manifest)
+    frozen = _active_frozen(args)
     raw = sys.stdin.read().strip()
     payload = json.loads(raw) if raw else {}
     if args.client == "agy":
@@ -443,6 +430,7 @@ def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="mem", description="memory-framework v4 CLI")
     p.add_argument("--version", action="version", version=f"mem {__version__} (api v{API_VERSION})")
     p.add_argument("--frozen-manifest", default=None, help="Path to grader-owned frozen_manifest.json")
+    p.add_argument("--frozen-sha256", default=None, help="Expected outer SHA-256 of frozen_manifest.json")
     sub = p.add_subparsers(dest="cmd", required=True)
 
     p_prep = sub.add_parser("prepare", help="Prepare a client session (versioned --json API)")
@@ -513,15 +501,6 @@ def build_parser() -> argparse.ArgumentParser:
     p_exp.add_argument("--profile", default=None)
     p_exp.add_argument("--include-local", action="store_true")
     p_exp.set_defaults(func=_cmd_export)
-
-    p_mig = sub.add_parser("migrate", help="Deterministic v3 -> v4 store migration")
-    p_mig.add_argument("--from-v3", required=True)
-    p_mig.add_argument("--to", required=True)
-    p_mig.add_argument("--store", default="xpu-arch")
-    p_mig.add_argument("--backup-local", default=None)
-    p_mig.add_argument("--scope-map", default=None)
-    p_mig.add_argument("--in-place", action="store_true")
-    p_mig.set_defaults(func=_cmd_migrate)
 
     p_pro = sub.add_parser("promote", help="Atomic cross-repo entry promotion with evidence gate")
     p_pro.add_argument("--from", dest="src", required=True)

@@ -52,7 +52,6 @@ def _setup_cli_store(root: Path, store_id: str = "demo") -> Path:
                 "title": "UB Bank Conflict Guide",
                 "authority": "reference",
                 "when": "When tuning UB bank conflicts on Ascend 950",
-                "legacy_id": "reference.arch-hw.ub-banks",
                 "cites": ["include/rt.h"],
             },
             "Silicon-verified 128 B subbank period for SIMT LDS/STS.",
@@ -104,14 +103,14 @@ def test_cli_full_lifecycle_zero_write_and_workspace_status(tmp_path: Path) -> N
         assert r_ren.returncode == 0, r_ren.stderr
         assert json.loads(r_ren.stdout)["counts"]["preload"] == 1
 
-        # Lookup by legacy_id, short_key, and exact `when`
+        # Lookup by short_key, URI, and exact `when`
         r_exp = _run_mem("export", "--workspace", str(repo), env_extra=env)
         assert r_exp.returncode == 0, r_exp.stderr
         exp = json.loads(r_exp.stdout)
         assert exp["count"] == 1
         sk = exp["entries"][0]["short_key"]
 
-        for q in (sk, "reference.arch-hw.ub-banks", "demo://hw/ub-banks", "When tuning UB bank conflicts on Ascend 950"):
+        for q in (sk, "demo://hw/ub-banks", "When tuning UB bank conflicts on Ascend 950"):
             r_get = _run_mem("get", "--workspace", str(repo), q, "--json", env_extra=env)
             assert r_get.returncode == 0, f"failed for {q}: {r_get.stderr}"
             assert json.loads(r_get.stdout)["matched"][0]["short_key"] == sk

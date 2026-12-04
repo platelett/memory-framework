@@ -51,7 +51,6 @@ def _deserialize_entry(d: dict[str, Any]) -> Entry:
         body=str(d["body"]),
         rel_path=str(d["rel_path"]),
         cites=tuple(d.get("cites") or ()),
-        legacy_id=d.get("legacy_id"),
         promoted_from=d.get("promoted_from"),
     )
 

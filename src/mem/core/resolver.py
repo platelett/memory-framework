@@ -171,23 +171,17 @@ def lookup_entries(
     entries: Iterable[Entry],
     queries: Iterable[str],
 ) -> tuple[list[Entry], list[str]]:
-    """Lookup entries by 12-hex short_key, full URI, legacy_id, legacy 12-hex key, or exact `when`.
+    """Lookup entries by 12-hex short_key, full URI, or exact `when`.
 
     Returns `(matched_entries, unmatched_queries)`. Fails loudly on ambiguous key matches.
     """
     all_entries = list(entries)
     by_uri: dict[str, Entry] = {e.uri: e for e in all_entries}
     by_short: dict[str, list[Entry]] = {}
-    by_legacy: dict[str, list[Entry]] = {}
-    by_legacy_short: dict[str, list[Entry]] = {}
     by_when: dict[str, list[Entry]] = {}
 
     for e in all_entries:
         by_short.setdefault(e.short_key, []).append(e)
-        if e.legacy_id:
-            by_legacy.setdefault(e.legacy_id, []).append(e)
-            if e.legacy_short_key:
-                by_legacy_short.setdefault(e.legacy_short_key, []).append(e)
         by_when.setdefault(e.when, []).append(e)
 
     matched: list[Entry] = []
@@ -210,18 +204,6 @@ def lookup_entries(
             hits = by_short[q]
             if len(hits) > 1:
                 raise LookupError(f"Ambiguous short_key {q!r}: {[h.uri for h in hits]}")
-            add_one(hits[0])
-            continue
-        if q in by_legacy:
-            hits = by_legacy[q]
-            if len(hits) > 1:
-                raise LookupError(f"Ambiguous legacy_id {q!r}: {[h.uri for h in hits]}")
-            add_one(hits[0])
-            continue
-        if q in by_legacy_short:
-            hits = by_legacy_short[q]
-            if len(hits) > 1:
-                raise LookupError(f"Ambiguous legacy short key {q!r}: {[h.uri for h in hits]}")
             add_one(hits[0])
             continue
         if q in by_when:

@@ -32,7 +32,7 @@ def _view_from_manifest(manifest: dict[str, Any], profile_id: str) -> ResolvedVi
     pdict = profiles[profile_id]
     pmeta = pdict["profile"]
     prof = Profile(
-        id=str(pmeta["id"]),
+        id=str(profile_id),
         store=str(pmeta["store"]),
         title=str(pmeta["title"]),
         description=str(pmeta.get("description") or ""),
@@ -172,7 +172,6 @@ def render_profile_payload(
             {
                 "uri": r.entry.uri,
                 "short_key": r.entry.short_key,
-                "legacy_id": r.entry.legacy_id,
                 "authority": r.entry.authority,
                 "sharing": r.entry.sharing,
                 "binding": r.binding,
@@ -254,6 +253,7 @@ def prepare_session_payload(
         env["MEM_WORKSPACE"] = eff_cwd
     if frozen is not None:
         env["MEM_FROZEN_MANIFEST"] = str(frozen.path)
+        env["MEM_FROZEN_SHA256"] = frozen.outer_file_sha256
     if state_base is not None:
         env["MEM_STATE_DIR"] = str(state_base)
 
@@ -401,7 +401,6 @@ def build_reloaded_entries_section(
                 body=d["body"],
                 rel_path=d["rel_path"],
                 cites=tuple(d.get("cites") or ()),
-                legacy_id=d.get("legacy_id"),
                 promoted_from=d.get("promoted_from"),
             )
             for d in res["matched"]

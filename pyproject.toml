@@ -5,16 +5,19 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "memory-framework"
 version = "4.0.0"
-description = "Versioned multi-repo agent memory engine (v4) with immutable published snapshots and frozen manifests"
+description = "Versioned multi-repo agent memory engine (v4) with immutable published snapshots, frozen manifests, and interactive client launchers"
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = []
 
 [project.scripts]
 mem = "mem.cli.main:main"
+magy = "mem.drivers.launcher:main_agy"
+mcodex = "mem.drivers.launcher:main_codex"
+mclaude = "mem.drivers.launcher:main_claude"
 
 [tool.setuptools.packages.find]
 where = ["src"]
 
 [tool.pytest.ini_options]
-testpaths = ["tests_v4"]
+testpaths = ["tests"]

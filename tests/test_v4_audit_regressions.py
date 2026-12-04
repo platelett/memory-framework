@@ -9,10 +9,9 @@ from pathlib import Path
 
 import pytest
 
-from mem.core.errors import FrozenPolicyError, GraphError, LookupError, MigrationError, SchemaError, ValidationError
+from mem.core.errors import FrozenPolicyError, GraphError, LookupError, SchemaError, ValidationError
 from mem.drivers.agy import handle_agy_hook
 from mem.drivers.shared import execute_get
-from mem.engine.migrate import migrate_v3_to_v4
 from mem.engine.promote import promote_entry
 from mem.engine.sync import publish_bindings
 from mem.store.io import atomic_write_text, format_frontmatter_markdown, format_profile_toml, format_store_toml
@@ -207,44 +206,6 @@ def test_p15_promote_rejects_traversal_and_directory_evidence(tmp_path: Path) ->
         promote_entry(src_root=src, dst_root=dst, entry_key="cannbench://d/e", dst_scope="dav3510/hw", evidence_path="subdir", state_base=state)
     with pytest.raises(ValidationError, match="Evidence gate"):
         promote_entry(src_root=src, dst_root=dst, entry_key="cannbench://d/e", dst_scope="dav3510/hw", state_base=state)
-
-
-def test_p16_migrate_rejects_stale_v3_annotations(tmp_path: Path) -> None:
-    src = tmp_path / "v3"
-    (src / ".memory" / "records" / "reference" / "hw").mkdir(parents=True)
-    (src / ".memory" / "task-types").mkdir(parents=True)
-    (src / ".memory" / "annotations").mkdir(parents=True)
-    (src / ".memory" / "records" / "reference" / "hw" / "r1.md").write_text(
-        '+++\nid = "reference.hw.r1"\ntitle = "R1"\nlayer = "reference"\ncategory = "hw"\nload_when = "When r1"\n+++\n\nBody\n',
-        encoding="utf-8",
-    )
-    (src / ".memory" / "task-types" / "t1.md").write_text("# T1\n", encoding="utf-8")
-    # Task record_hash != always record_hash (stale!)
-    (src / ".memory" / "annotations" / "matrix.json").write_text(
-        json.dumps(
-            {
-                "always": {"reference.hw.r1": {"label": "not-always", "record_hash": "hash_new"}},
-                "tasks": {"t1": {"task_hash": "th", "records": {"reference.hw.r1": {"label": "eager", "record_hash": "hash_old"}}}},
-            }
-        ),
-        encoding="utf-8",
-    )
-    with pytest.raises(MigrationError, match="stale"):
-        migrate_v3_to_v4(src, tmp_path / "v4_out")
-    assert not (tmp_path / "v4_out" / ".memory").exists()
-
-    # Even when always AND task carry the SAME stale hash != on-disk bytes, migration MUST fail closed (P1-6!)
-    (src / ".memory" / "annotations" / "matrix.json").write_text(
-        json.dumps(
-            {
-                "always": {"reference.hw.r1": {"label": "not-always", "record_hash": "matching_but_stale"}},
-                "tasks": {"t1": {"task_hash": "th", "records": {"reference.hw.r1": {"label": "eager", "record_hash": "matching_but_stale"}}}},
-            }
-        ),
-        encoding="utf-8",
-    )
-    with pytest.raises(MigrationError, match="stale"):
-        migrate_v3_to_v4(src, tmp_path / "v4_out2")
 
 
 def test_p06_agy_batched_subagents_validation(tmp_path: Path) -> None:

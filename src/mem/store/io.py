@@ -120,7 +120,7 @@ def _toml_key(key: str) -> str:
 
 def format_frontmatter_markdown(meta: dict[str, Any], body: str) -> str:
     """Deterministically serialize an entry with TOML `+++` frontmatter."""
-    ordered_keys = ["title", "authority", "when", "legacy_id", "cites", "promoted_from"]
+    ordered_keys = ["title", "authority", "when", "cites", "promoted_from"]
     lines = ["+++"]
     emitted: set[str] = set()
     for k in ordered_keys:

@@ -43,9 +43,3 @@ class PublishError(MemError):
     """Failed snapshot publication, stale binding violation, or concurrency error."""
 
     exit_code = 4
-
-
-class MigrationError(MemError):
-    """Deterministic v3 -> v4 migration failure or safety violation."""
-
-    exit_code = 5

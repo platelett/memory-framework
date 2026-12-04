@@ -121,7 +121,7 @@ def promote_entry(
             if src_entry is None:
                 matches = [
                     e for e in src_store.entries.values()
-                    if e.short_key == entry_key or e.legacy_id == entry_key
+                    if e.short_key == entry_key
                 ]
                 if len(matches) != 1:
                     raise PublishError(f"Source entry {entry_key!r} not uniquely found in {s_root}")

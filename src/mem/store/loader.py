@@ -257,11 +257,15 @@ def verify_frozen_manifest(
     )
 
 
-def load_frozen_manifest(path: Path | str) -> FrozenManifest:
-    return verify_frozen_manifest(path, verify_engine=True)
+def load_frozen_manifest(path: Path | str, *, expected_outer_sha256: str | None = None) -> FrozenManifest:
+    return verify_frozen_manifest(path, expected_outer_sha256=expected_outer_sha256, verify_engine=True)
 
 
-def active_frozen_manifest(explicit_path: str | Path | None = None) -> FrozenManifest | None:
+def active_frozen_manifest(
+    explicit_path: str | Path | None = None,
+    *,
+    expected_outer_sha256: str | None = None,
+) -> FrozenManifest | None:
     env_path = os.environ.get("MEM_FROZEN_MANIFEST", "").strip()
     if explicit_path and env_path:
         p1 = Path(explicit_path).expanduser().resolve()
@@ -270,8 +274,16 @@ def active_frozen_manifest(explicit_path: str | Path | None = None) -> FrozenMan
             raise FrozenPolicyError(
                 f"Conflicting --frozen-manifest ({p1}) and MEM_FROZEN_MANIFEST ({p2})"
             )
+    env_sha = os.environ.get("MEM_FROZEN_SHA256", "").strip()
+    if expected_outer_sha256 and env_sha and expected_outer_sha256.strip() != env_sha:
+        raise FrozenPolicyError(
+            f"Conflicting --frozen-sha256 ({expected_outer_sha256}) and MEM_FROZEN_SHA256 ({env_sha})"
+        )
     chosen = explicit_path or env_path
-    return load_frozen_manifest(chosen) if chosen else None
+    eff_sha = (expected_outer_sha256.strip() if expected_outer_sha256 else None) or (env_sha or None)
+    if eff_sha and not chosen:
+        raise FrozenPolicyError("MEM_FROZEN_SHA256/--frozen-sha256 set without an active frozen manifest")
+    return load_frozen_manifest(chosen, expected_outer_sha256=eff_sha) if chosen else None
 
 
 @dataclass
@@ -333,7 +345,6 @@ def _load_entries_dir(
         if not isinstance(raw_cites, list) or not all(isinstance(c, str) for c in raw_cites):
             raise SchemaError(f"Entry 'cites' must be a list of relative paths: {md}")
         cites = tuple(raw_cites)
-        legacy_id = str(meta["legacy_id"]).strip() if meta.get("legacy_id") else None
         promoted_from = str(meta["promoted_from"]).strip() if meta.get("promoted_from") else None
 
         uri = f"{store_id}://{scope}/{slug}"
@@ -351,7 +362,6 @@ def _load_entries_dir(
             body=body.rstrip() + "\n" if body.strip() else "",
             rel_path=md.relative_to(memory_dir).as_posix(),
             cites=cites,
-            legacy_id=legacy_id,
             promoted_from=promoted_from,
         )
     return out

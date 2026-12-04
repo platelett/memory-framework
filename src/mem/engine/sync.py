@@ -35,9 +35,6 @@ def _resolve_target_uri(key: str, entries: dict[str, Entry]) -> Entry:
     by_short = [e for e in entries.values() if e.short_key == key]
     if len(by_short) == 1:
         return by_short[0]
-    by_legacy = [e for e in entries.values() if e.legacy_id == key]
-    if len(by_legacy) == 1:
-        return by_legacy[0]
     raise PublishError(f"Unknown or ambiguous entry identifier in publish binding: {key!r}")
 
 

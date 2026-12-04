@@ -48,7 +48,7 @@ def bm25_search(
         doc_tokens = (
             _tokenize(e.title) * 3
             + _tokenize(e.when) * 3
-            + _tokenize(f"{e.store} {e.scope} {e.slug} {e.legacy_id or ''}") * 2
+            + _tokenize(f"{e.store} {e.scope} {e.slug}") * 2
             + _tokenize(e.body)
         )
         docs.append(doc_tokens)

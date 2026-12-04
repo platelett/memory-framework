@@ -107,16 +107,11 @@ class Entry:
     body: str
     rel_path: str
     cites: tuple[str, ...] = ()
-    legacy_id: str | None = None
     promoted_from: str | None = None
 
     @property
     def short_key(self) -> str:
         return short_key_for_uri(self.uri)
-
-    @property
-    def legacy_short_key(self) -> str | None:
-        return short_key_for_uri(self.legacy_id) if self.legacy_id else None
 
     @property
     def content_digest(self) -> str:
@@ -136,8 +131,6 @@ class Entry:
         return {
             "uri": self.uri,
             "short_key": self.short_key,
-            "legacy_id": self.legacy_id,
-            "legacy_short_key": self.legacy_short_key,
             "store": self.store,
             "scope": self.scope,
             "slug": self.slug,

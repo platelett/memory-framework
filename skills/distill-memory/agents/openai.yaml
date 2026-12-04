@@ -1,4 +1,0 @@
-interface:
-  display_name: "Distill Memory"
-  short_description: "Synthesize practice worktree memories into mainline"
-  default_prompt: "Use $distill-memory to review and distill practice memory worktrees into mainline."

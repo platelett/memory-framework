@@ -20,7 +20,7 @@ from .shared import (
 )
 
 _MEM_HEADER_RE = re.compile(r"# Workspace memory - profile `([^`]+)`(?: \(injection ([0-9a-f]+)\))?")
-_SUBAGENT_PROFILE_RE = re.compile(r"^Memory-(?:Profile|Task):\s*([a-z0-9][a-z0-9_:-]*)\s*$")
+_SUBAGENT_PROFILE_RE = re.compile(r"^Memory-Profile:\s*([a-z0-9][a-z0-9_:-]*)\s*$")
 _CHILD_CONV_RE = re.compile(r"\b([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\b", re.IGNORECASE)
 
 
@@ -171,7 +171,7 @@ def handle_agy_hook(
                             "decision": "deny",
                             "reason": (
                                 f"Memory Framework v4: Subagent {idx} `Prompt` must start with "
-                                f"`Memory-Profile: <profile>` (or `Memory-Task: <profile>`)."
+                                "`Memory-Profile: <profile>`."
                             ),
                         }
                     chosen = m.group(1)
@@ -225,6 +225,16 @@ def handle_agy_hook(
     if event == "PreInvocation":
         with state_lock(f"agy_conv:{conv_id}", base=state_base):
             cstate = _load_conv_state(conv_id, state_base)
+            launch_nonce = (e.get("MEM_LAUNCH_NONCE") or "").strip()
+            # Reconcile resumed root conversation when the launcher started with a fresh selection (audit P1)
+            if conv_id == root_conv_id and launch_nonce and cstate.get("launch_nonce") != launch_nonce:
+                cstate["launch_nonce"] = launch_nonce
+                cstate["profile"] = default_profile
+                cstate["snapshot_sha"] = e.get("MEM_SNAPSHOT") or None
+                cstate["generation_id"] = None
+                cstate["injection_id"] = None
+                _save_conv_state(conv_id, cstate, state_base)
+
             profile = str(cstate.get("profile") or (default_profile if conv_id == root_conv_id else "none"))
             if profile == "none":
                 return {}

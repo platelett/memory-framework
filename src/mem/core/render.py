@@ -101,12 +101,11 @@ def render_entry_detail(entry_list: list[ResolvedEntry] | list[object]) -> str:
     for item in entry_list:
         e = item.entry if isinstance(item, ResolvedEntry) else item
         cites_line = f"\nCites: {', '.join(e.cites)}" if e.cites else ""
-        legacy_line = f"\nLegacy-ID: {e.legacy_id}" if e.legacy_id else ""
         blocks.append(
             f"## [{e.short_key}] {e.title}\n"
             f"URI: {e.uri}\n"
             f"Authority: {e.authority} | Sharing: {e.sharing} | Digest: {e.content_digest[:12]}"
-            f"{legacy_line}{cites_line}\n"
+            f"{cites_line}\n"
             f"When: {e.when}\n\n"
             f"{e.body.strip()}\n"
         )

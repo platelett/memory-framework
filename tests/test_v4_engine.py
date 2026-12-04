@@ -13,10 +13,9 @@ from pathlib import Path
 
 import pytest
 
-from mem.core.errors import FrozenPolicyError, GraphError, LookupError, MigrationError, PublishError, ValidationError
+from mem.core.errors import FrozenPolicyError, GraphError, LookupError, PublishError, ValidationError
 from mem.drivers.agy import handle_agy_hook
 from mem.drivers.shared import execute_get, prepare_session_payload, render_profile_payload
-from mem.engine.migrate import migrate_v3_to_v4
 from mem.engine.promote import promote_entry
 from mem.engine.sync import publish_bindings
 from mem.engine.validate import check_store
@@ -55,7 +54,6 @@ def _make_store(
                     "authority": e.get("authority", "reference"),
                     "when": e["when"],
                     "cites": e.get("cites"),
-                    "legacy_id": e.get("legacy_id"),
                 },
                 e["body"],
             ),
@@ -444,29 +442,3 @@ def test_atomic_promote_evidence_gate_and_rollback(tmp_path: Path) -> None:
     assert res["source_removed"] is True
     assert not (src / ".memory" / "entries" / "draft" / "backed.md").exists()
     assert (dst / ".memory" / "entries" / "dav3510" / "hw" / "backed.md").is_file()
-
-
-def test_migrate_real_xpu_v3_and_refuse_symlink_target(tmp_path: Path) -> None:
-    real_xpu = Path("/home/songjx/workspace/xpu-arch-factory")
-    if not (real_xpu / ".memory" / "records").is_dir():
-        pytest.skip("Real xpu-arch-factory v3 bank not present")
-
-    # 1. Must refuse symlink destination .memory (P0-3)
-    sym_dst = tmp_path / "sym_dst"
-    sym_dst.mkdir()
-    os.symlink(real_xpu / ".memory", sym_dst / ".memory")
-    with pytest.raises(MigrationError, match="symlink"):
-        migrate_v3_to_v4(real_xpu, sym_dst)
-
-    # 2. Full lossless deterministic migration of real 38+1 bank
-    dst = tmp_path / "migrated_xpu"
-    bak = tmp_path / "local_backup"
-    res = migrate_v3_to_v4(real_xpu, dst, store_id="xpu-arch", backup_local_dir=bak)
-    assert res["ok"] is True
-    assert res["records_shared"] == 38
-    assert res["records_local"] == 1
-    assert res["profiles"]["arch-explore"] == {"shared_eager": 21, "shared_lazy": 17, "local_eager": 1, "local_lazy": 0}
-    assert res["profiles"]["op-dev-ascendc"] == {"shared_eager": 15, "shared_lazy": 23, "local_eager": 1, "local_lazy": 0}
-    assert res["profiles"]["op-dev-cannbot-dsl"] == {"shared_eager": 12, "shared_lazy": 26, "local_eager": 1, "local_lazy": 0}
-    assert (bak / "records" / "policy" / "local" / "host-a5-slurm-and-cann-env.md").is_file()
-    assert (dst / ".memory" / "entries.local" / "local" / "host" / "host-a5-slurm-and-cann-env.md").is_file()
