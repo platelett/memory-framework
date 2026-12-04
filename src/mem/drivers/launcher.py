@@ -538,6 +538,22 @@ def _read_key(fd: int, wake_r: int | None = None) -> str:
     return chr(raw0)
 
 
+def _format_display_path(path: Path, cwd: Path | None = None) -> str:
+    """Format a path relative to cwd when nearby, otherwise `~`-shortened."""
+    base = (cwd or Path.cwd()).expanduser().resolve()
+    target = path.expanduser().resolve()
+    try:
+        rel = os.path.relpath(str(target), str(base))
+        if not rel.startswith(f"..{os.sep}..{os.sep}.."):
+            return rel
+    except ValueError:
+        pass
+    try:
+        return "~/" + target.relative_to(Path.home().resolve()).as_posix()
+    except ValueError:
+        return str(target)
+
+
 def _render_menu_lines(
     client: str,
     items: list[ChoiceItem],
@@ -570,7 +586,11 @@ def _render_menu_lines(
         if item.group != last_group:
             if last_group is not None:
                 body_rows.append((None, ""))
-            g_text = f"[{item.group}] {item.workspace}" if (multi_store and not item.built_in and item.workspace) else f"[{item.group}]"
+            g_text = (
+                f"[{item.group}] {_format_display_path(item.workspace)}"
+                if (multi_store and not item.built_in and item.workspace)
+                else f"[{item.group}]"
+            )
             body_rows.append((None, f"  \033[2m{_clip_display(g_text, max(1, width - 2))}\033[0m"))
             last_group = item.group
         num = idx + 1

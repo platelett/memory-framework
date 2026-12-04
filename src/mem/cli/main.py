@@ -375,10 +375,16 @@ def _cmd_workspace_status(args: argparse.Namespace) -> int:
     if args.json:
         _print_json(out)
     else:
+        cwd = Path.cwd().resolve()
         print(f"[WORKSPACE] {out['workspace']} (leader={out['leader']})")
         for m in members_report:
+            try:
+                rel_p = os.path.relpath(str(m["repo_root"]), str(cwd))
+                disp_p = rel_p if not rel_p.startswith(f"..{os.sep}..{os.sep}..") else str(m["repo_root"])
+            except ValueError:
+                disp_p = str(m["repo_root"])
             print(
-                f"  - {m['store']} ({m['repo_root']}): entries={m['entries_total']} "
+                f"  - {m['store']} ({disp_p}): entries={m['entries_total']} "
                 f"stale={m['stale_total']} dag={m['stores_in_dag']}"
             )
     return 0
