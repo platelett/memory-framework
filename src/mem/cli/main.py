@@ -14,6 +14,7 @@ from mem import API_VERSION, __version__
 from mem.core.errors import FrozenPolicyError, MemError
 from mem.core.search import bm25_search
 from mem.drivers.agy import handle_agy_hook
+from mem.drivers.codex_hooks import handle_codex_hook, install_codex_hooks
 from mem.drivers.shared import (
     execute_get,
     prepare_session_payload,
@@ -35,7 +36,11 @@ from mem.store.publish import (
     load_published_manifest,
     materialize_frozen_bundle,
 )
-from mem.store.runtime import refresh_session_pin
+from mem.store.runtime import (
+    active_conversation_identity_from_env,
+    find_conv_state_any_client,
+    refresh_session_pin,
+)
 
 
 def _default_workspace(arg_ws: str | None, *, allow_workspace_toml: bool = False) -> Path:
@@ -47,19 +52,13 @@ def _default_workspace(arg_ws: str | None, *, allow_workspace_toml: bool = False
             return cand
         if allow_workspace_toml and (cand / "workspace.toml").is_file():
             return cand
-    # Check active agy conversation's preserved workspace before falling back to launcher MEM_WORKSPACE (P1!)
-    cid = (os.environ.get("MEM_CONVERSATION_ID") or os.environ.get("ANTIGRAVITY_CONVERSATION_ID") or "").strip()
+    # Check active agy/codex conversation's preserved workspace before falling back to launcher MEM_WORKSPACE (P1!)
+    pref_client, cid = active_conversation_identity_from_env()
     if cid and not allow_workspace_toml:
-        from mem.store.runtime import state_root
-        safe_cid = hashlib.sha256(cid.encode("utf-8")).hexdigest()[:24]
-        cpath = state_root() / "agy_conversations" / f"{safe_cid}.json"
-        if cpath.is_file():
-            try:
-                cws = json.loads(cpath.read_text(encoding="utf-8")).get("workspace")
-                if isinstance(cws, str) and cws.strip() and (Path(cws) / ".memory" / "memory.toml").is_file():
-                    return Path(cws).expanduser().resolve()
-            except Exception:
-                pass
+        cobj = find_conv_state_any_client(cid, preferred_client=pref_client)
+        cws = cobj.get("workspace") if cobj else None
+        if isinstance(cws, str) and cws.strip() and (Path(cws) / ".memory" / "memory.toml").is_file():
+            return Path(cws).expanduser().resolve()
     env_ws = os.environ.get("MEM_WORKSPACE", "").strip()
     if env_ws:
         return Path(env_ws).expanduser().resolve()
@@ -445,14 +444,53 @@ def _cmd_heartbeat(args: argparse.Namespace) -> int:
 
 
 def _cmd_hook(args: argparse.Namespace) -> int:
-    frozen = _active_frozen(args)
-    raw = sys.stdin.read().strip()
-    payload = json.loads(raw) if raw else {}
     if args.client == "agy":
+        if args.event not in ("PreInvocation", "PreToolUse", "PostToolUse"):
+            raise MemError(f"Unsupported agy hook event: {args.event}")
+        frozen = _active_frozen(args)
+        raw = sys.stdin.read().strip()
+        payload = json.loads(raw) if raw else {}
         resp = handle_agy_hook(args.event, payload, frozen_override=frozen)
         print(json.dumps(resp, ensure_ascii=False))
         return 0
+    if args.client == "codex":
+        if args.event not in ("UserPromptSubmit", "SessionStart", "PostCompact"):
+            raise MemError(f"Unsupported codex hook event: {args.event}")
+        # P0-1: Codex 0.172 ONLY blocks UserPromptSubmit on exit code 2 + non-empty stderr (exit 3 fails open!).
+        # Translate frozen-verification, policy, and required-state errors into exit 2 + stderr at the CLI boundary.
+        hooks_active = os.environ.get("MEM_CODEX_HOOKS") == "1"
+        frozen_env = bool(os.environ.get("MEM_FROZEN_MANIFEST") or args.frozen_manifest)
+        try:
+            frozen = _active_frozen(args)
+            raw = sys.stdin.read().strip()
+            payload = json.loads(raw) if raw else {}
+            resp = handle_codex_hook(args.event, payload, frozen_override=frozen)
+            print(json.dumps(resp, ensure_ascii=False))
+            return 0
+        except Exception as exc:
+            if (hooks_active or frozen_env) and args.event in ("UserPromptSubmit", "SessionStart"):
+                print(f"ERROR: {exc}", file=sys.stderr)
+                return 2
+            raise
     raise MemError(f"Unsupported hook client: {args.client}")
+
+
+def _cmd_install_hooks(args: argparse.Namespace) -> int:
+    frozen = _active_frozen(args)
+    if frozen is not None:
+        raise FrozenPolicyError("`mem install-hooks` is forbidden under --frozen-manifest")
+    if args.client == "codex":
+        codex_home = Path(args.codex_home or os.environ.get("CODEX_HOME") or (Path.home() / ".codex")).expanduser().resolve()
+        codex_bin = args.codex_bin or os.environ.get("MEM_CODEX_BIN", "codex")
+        res = install_codex_hooks(codex_home, codex_bin=codex_bin)
+        if args.json:
+            _print_json(res)
+        else:
+            print(
+                f"[MEM INSTALL-HOOKS] codex home={res['codex_home']} hooks={len(res['trusted'])} trusted"
+            )
+        return 0
+    raise MemError(f"Unsupported install-hooks client: {args.client}")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -568,10 +606,20 @@ def build_parser() -> argparse.ArgumentParser:
     p_hb.add_argument("--json", action="store_true")
     p_hb.set_defaults(func=_cmd_heartbeat)
 
-    p_hk = sub.add_parser("hook", help="Client hook runner (gated by MEM_AGY_HOOKS=1)")
-    p_hk.add_argument("client", choices=["agy"])
-    p_hk.add_argument("event", choices=["PreInvocation", "PreToolUse", "PostToolUse"])
+    p_hk = sub.add_parser("hook", help="Client hook runner (gated by MEM_AGY_HOOKS=1 / MEM_CODEX_HOOKS=1)")
+    p_hk.add_argument("client", choices=["agy", "codex"])
+    p_hk.add_argument(
+        "event",
+        choices=["PreInvocation", "PreToolUse", "PostToolUse", "UserPromptSubmit", "SessionStart", "PostCompact"],
+    )
     p_hk.set_defaults(func=_cmd_hook)
+
+    p_ih = sub.add_parser("install-hooks", help="Install and trust native client hooks (e.g. Codex hooks.json)")
+    p_ih.add_argument("client", choices=["codex"])
+    p_ih.add_argument("--codex-home", default=None, help="Target CODEX_HOME directory (default: $CODEX_HOME or ~/.codex)")
+    p_ih.add_argument("--codex-bin", default=None, help="Codex CLI binary path (default: codex)")
+    p_ih.add_argument("--json", action="store_true")
+    p_ih.set_defaults(func=_cmd_install_hooks)
 
     return p
 

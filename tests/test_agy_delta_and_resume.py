@@ -336,13 +336,17 @@ def test_delta_audit_p1_p2_regressions(tmp_path: Path, monkeypatch: pytest.Monke
     fm_path = json.loads(r_frz.stdout)["frozen_manifest"]
     frozen = active_frozen_manifest(fm_path)
 
-    # First run live `all-eager` in conv-live2frz, then try to resume under frozen manifest (which forbids all-eager!)
+    # First run live `all-eager` in conv-live2frz, then try to resume under frozen manifest -> rejected immediately before any mutation!
     env_live = {"MEM_AGY_HOOKS": "1", "MEM_WORKSPACE": str(repo), "MEM_PROFILE": "all-eager"}
     r_live = handle_agy_hook("PreInvocation", {"conversationId": "conv-live2frz", "transcript_text": ""}, env=env_live, state_base=state)
     msg_live = r_live["injectSteps"][0]["systemMessage"]["systemMessage"]
     env_frz = {"MEM_AGY_HOOKS": "1", "MEM_FROZEN_MANIFEST": fm_path, "MEM_PROFILE": "op-dev"}
-    with pytest.raises(FrozenPolicyError, match="forbidden"):
+    with pytest.raises(FrozenPolicyError, match="Refusing to resume"):
         handle_agy_hook("PreInvocation", {"conversationId": "conv-live2frz", "transcript_text": msg_live}, env=env_frz, state_base=state, frozen_override=frozen)
+    # And a fresh frozen conversation with a forbidden profile (`all-eager`) is still rejected as forbidden!
+    env_frz_bad = {"MEM_AGY_HOOKS": "1", "MEM_FROZEN_MANIFEST": fm_path, "MEM_PROFILE": "all-eager"}
+    with pytest.raises(FrozenPolicyError, match="forbidden"):
+        handle_agy_hook("PreInvocation", {"conversationId": "conv-frz-badprof", "transcript_text": ""}, env=env_frz_bad, state_base=state, frozen_override=frozen)
 
     # Even if live profile WAS allowed (`op-dev`), resuming a live conversation under frozen MUST fail closed (P1!)
     r_live_ok = handle_agy_hook("PreInvocation", {"conversationId": "conv-live2frz-ok", "transcript_text": ""}, env=env, state_base=state)
@@ -383,3 +387,42 @@ def test_delta_audit_p1_p2_regressions(tmp_path: Path, monkeypatch: pytest.Monke
             env={"MEM_AGY_HOOKS": "1", "MEM_WORKSPACE": str(repo), "MEM_PROFILE": "all-lazy"},
             state_base=state,
         )
+
+    # 7. Background task SYSTEM_MESSAGE quoting another session's memory header must NOT trigger false re-injection!
+    tpath = tmp_path / "agy_transcript.jsonl"
+    r_t1 = handle_agy_hook(
+        "PreInvocation", {"conversationId": "conv-bg", "transcriptPath": str(tpath)}, env=env, state_base=state
+    )
+    bg_msg1 = r_t1["injectSteps"][0]["systemMessage"]["systemMessage"]
+    tpath.write_text(
+        json.dumps(
+            {
+                "type": "SYSTEM_MESSAGE",
+                "source": "SYSTEM_SDK",
+                "content": (
+                    "The following is a <SYSTEM_MESSAGE>\n\n<SYSTEM_MESSAGE>\n"
+                    f"The following system message was injected by a PreInvocation hook:\n{bg_msg1}\n</SYSTEM_MESSAGE>"
+                ),
+            }
+        )
+        + "\n"
+        + json.dumps(
+            {
+                "type": "SYSTEM_MESSAGE",
+                "source": "SYSTEM",
+                "content": (
+                    "The following is a <SYSTEM_MESSAGE>\n\n<SYSTEM_MESSAGE>\n"
+                    "[Message] sender=task-999 content=Output: # Workspace memory delta - profile `other` (injection 112233445566)\n"
+                    "</SYSTEM_MESSAGE>"
+                ),
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    assert (
+        handle_agy_hook(
+            "PreInvocation", {"conversationId": "conv-bg", "transcriptPath": str(tpath)}, env=env, state_base=state
+        )
+        == {}
+    )

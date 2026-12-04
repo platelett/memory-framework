@@ -26,9 +26,13 @@ default_workspace = "/path/to/workspace"
   - `--list`
   - `--raw` (skip memory)
   - `--` (explicit boundary before native client arguments)
+- **Hook-driven live Delta & `/compact` recovery (`magy` & `mcodex`)**:
+  - Both `magy` (`PreInvocation`) and `mcodex` (Codex 0.172+ native `UserPromptSubmit` + `PostCompact` hooks in `$CODEX_HOME/hooks.json`) inject Full memory on Turn 1 / compaction, compact live Delta on external `mem publish` (for both `mainline` and `readonly`), skip self-authored `mem publish` (via `ANTIGRAVITY_CONVERSATION_ID` / `CODEX_SESSION_ID`), preserve `(workspace, profile)` across `/resume`, and pin strictly under `--frozen-manifest`.
+  - Raw `codex` / `codex-subagent` runs without `MEM_CODEX_HOOKS=1` stay 100% inert (`{}` via fast shell guard). Set `MEM_CODEX_NO_HOOKS=1` to force file-backed profile fallback.
 
 ## Core `mem` CLI
 
+- `mem install-hooks codex [--codex-home <dir>]`
 - `mem check --workspace <repo> --require-fresh`
 - `mem publish --workspace <repo> [--profile <p>] [--bind <uri>=<pin|preload|on-demand|omit>]`
 - `mem render --workspace <repo> --profile <p>`

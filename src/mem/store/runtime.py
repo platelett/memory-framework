@@ -56,6 +56,85 @@ def locks_dir(base: Path | None = None) -> Path:
     return (base or state_root()) / "locks"
 
 
+def conv_state_path(client: str, conversation_id: str, base: Path | None = None) -> Path:
+    safe = hashlib.sha256(conversation_id.encode("utf-8")).hexdigest()[:24]
+    subdir = "agy_conversations" if client == "agy" else f"{client}_conversations"
+    return (base or state_root()) / subdir / f"{safe}.json"
+
+
+def load_conv_state(client: str, conversation_id: str, base: Path | None = None) -> dict[str, Any]:
+    p = conv_state_path(client, conversation_id, base)
+    if not p.is_file():
+        return {}
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def save_conv_state(client: str, conversation_id: str, data: dict[str, Any], base: Path | None = None) -> None:
+    p = conv_state_path(client, conversation_id, base)
+    atomic_write_json(p, data, mode=0o600)
+
+
+def active_conversation_identity_from_env(env: dict[str, str] | None = None) -> tuple[str | None, str]:
+    """Resolve `(preferred_client, conversation_id)` respecting `MEM_CLIENT` so cross-client IDs never shadow."""
+    src = env if env is not None else os.environ
+    client = (src.get("MEM_CLIENT") or "").strip().lower()
+    explicit = (src.get("MEM_CONVERSATION_ID") or "").strip()
+    if explicit:
+        return (client if client in ("agy", "codex") else None), explicit
+    if client == "codex":
+        for key in ("CODEX_SESSION_ID", "CODEX_THREAD_ID"):
+            val = (src.get(key) or "").strip()
+            if val:
+                return "codex", val
+        return "codex", ""
+    if client == "agy":
+        val = (src.get("ANTIGRAVITY_CONVERSATION_ID") or "").strip()
+        return "agy", val
+    for key in ("CODEX_SESSION_ID", "CODEX_THREAD_ID"):
+        val = (src.get(key) or "").strip()
+        if val:
+            return "codex", val
+    val = (src.get("ANTIGRAVITY_CONVERSATION_ID") or "").strip()
+    if val:
+        return "agy", val
+    return None, ""
+
+
+def active_conversation_id_from_env(env: dict[str, str] | None = None) -> str:
+    """Resolve the active conversation/session ID exported by `agy` or `codex` into tool subprocesses."""
+    _, cid = active_conversation_identity_from_env(env)
+    return cid
+
+
+def find_conv_state_any_client(
+    conversation_id: str,
+    *,
+    preferred_client: str | None = None,
+    base: Path | None = None,
+) -> dict[str, Any] | None:
+    """Look up saved conversation state across `agy` and `codex`, checking `preferred_client` first."""
+    cid = (conversation_id or "").strip()
+    if not cid:
+        return None
+    order = ("codex", "agy") if preferred_client == "codex" else ("agy", "codex")
+    for client in order:
+        st = load_conv_state(client, cid, base=base)
+        if st:
+            return st
+    return None
+
+
+def codex_home_lock(codex_home: Path) -> contextlib.AbstractContextManager[None]:
+    """Host-scoped lock for `$CODEX_HOME` mutations, independent of `MEM_STATE_DIR` (audit P1-5)."""
+    uid = os.getuid() if hasattr(os, "getuid") else 0
+    lock_base = Path(f"/tmp/mem_codex_home_locks_{uid}")
+    return state_lock(f"codex_home:{checkout_id_for(codex_home)}", base=lock_base)
+
+
 import threading
 
 _HELD_LOCKS_LOCAL = threading.local()

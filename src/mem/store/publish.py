@@ -23,6 +23,7 @@ from mem.core.resolver import builtin_profile, resolve_profile_view
 from .io import atomic_write_json, atomic_write_text
 from .loader import FrozenManifest, LoadedStoreGraph, load_store_graph
 from .runtime import (
+    active_conversation_id_from_env,
     active_pinned_snapshots,
     checkout_dir,
     record_publish_provenance,
@@ -298,11 +299,7 @@ def publish_store_snapshots(
         full_sha, _ = _materialize_snapshot(full_payload, dest_parent=sdir)
 
         # Record provenance BEFORE swapping symlinks so a mid-crash never leaves an unlogged swap masking an earlier self-edit (P1!)
-        actor_conv = (
-            os.environ.get("MEM_CONVERSATION_ID")
-            or os.environ.get("ANTIGRAVITY_CONVERSATION_ID")
-            or ""
-        ).strip() or None
+        actor_conv = active_conversation_id_from_env() or None
         record_publish_provenance(
             repo_root=root,
             from_sha=prev_full_sha,

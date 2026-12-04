@@ -17,11 +17,19 @@ from mem.core.render import render_delta_markdown, render_entry_detail, render_v
 from mem.core.resolver import lookup_entries
 from mem.store.loader import FrozenManifest
 from mem.store.publish import load_published_manifest, manifest_entries
-from mem.store.runtime import pin_session_snapshot, read_get_receipt, record_get_receipt, state_lock
+from mem.store.runtime import (
+    active_conversation_identity_from_env,
+    find_conv_state_any_client,
+    pin_session_snapshot,
+    read_get_receipt,
+    record_get_receipt,
+    state_lock,
+)
 
 RECEIPT_MARKER_PREFIX = "<!-- MEM_GET_RECEIPT:"
 RECEIPT_MARKER_SUFFIX = " -->"
 RECEIPT_MARKER_RE = re.compile(r"<!-- MEM_GET_RECEIPT:(\{[^\n]+\}) -->")
+_GEN_HEX12_RE = re.compile(r"^[0-9a-f]{12}$")
 
 
 def _view_from_manifest(manifest: dict[str, Any], profile_id: str) -> ResolvedView:
@@ -348,21 +356,23 @@ def execute_get(
 ) -> dict[str, Any]:
     """Execute `mem get` against an immutable snapshot with fail-closed frozen visibility (P0-3, P1-4)."""
     eff_snap = snapshot_sha
-    cid = conversation_id or os.environ.get("MEM_CONVERSATION_ID", "").strip() or os.environ.get("ANTIGRAVITY_CONVERSATION_ID", "").strip()
-    if frozen is None and not eff_snap and cid:
-        # Resolve active conversation's pinned snapshot so silent advances stay consistent without breaking after GC (P1!)
-        safe_cid = hashlib.sha256(cid.encode("utf-8")).hexdigest()[:24]
-        from mem.store.runtime import state_root
-        cpath = (state_base or state_root()) / "agy_conversations" / f"{safe_cid}.json"
-        if cpath.is_file():
-            try:
-                cobj = json.loads(cpath.read_text(encoding="utf-8"))
-                c_ws = cobj.get("workspace")
-                if isinstance(cobj.get("snapshot_sha"), str) and cobj["snapshot_sha"]:
-                    if repo_root is None or not c_ws or Path(c_ws).resolve() == Path(repo_root).expanduser().resolve():
-                        eff_snap = cobj["snapshot_sha"]
-            except Exception:
-                pass
+    pref_client, env_cid = active_conversation_identity_from_env()
+    cid = (conversation_id or "").strip() or env_cid
+    cobj = find_conv_state_any_client(cid, preferred_client=pref_client, base=state_base) if cid else None
+    cobj_compatible = False
+    if cobj:
+        c_ws = cobj.get("workspace")
+        ws_ok = (
+            frozen is not None
+            or repo_root is None
+            or not c_ws
+            or Path(c_ws).resolve() == Path(repo_root).expanduser().resolve()
+        )
+        snap_ok = not snapshot_sha or snapshot_sha == cobj.get("snapshot_sha")
+        cobj_compatible = bool(ws_ok and snap_ok)
+        if frozen is None and not eff_snap and ws_ok and isinstance(cobj.get("snapshot_sha"), str) and cobj["snapshot_sha"]:
+            # Resolve active conversation's pinned snapshot so silent advances stay consistent without breaking after GC (P1!)
+            eff_snap = cobj["snapshot_sha"]
     manifest = load_published_manifest(
         repo_root=repo_root,
         snapshot_sha=eff_snap,
@@ -381,8 +391,11 @@ def execute_get(
         {"short_key": e.short_key, "uri": e.uri, "title": e.title}
         for e in matched
     ]
-    gid = generation_id or os.environ.get("MEM_GENERATION_ID", "").strip() or snap_sha[:12]
-    if cid:
+    raw_cobj_gen = str(cobj.get("generation_id") or "").strip() if (cobj and cobj_compatible) else ""
+    cobj_gen = raw_cobj_gen if _GEN_HEX12_RE.fullmatch(raw_cobj_gen) else ""
+    explicit_gen = (generation_id or "").strip()
+    gid = explicit_gen or cobj_gen or os.environ.get("MEM_GENERATION_ID", "").strip() or snap_sha[:12]
+    if cid and (explicit_gen or cobj_compatible or not cobj):
         record_get_receipt(
             conversation_id=cid,
             generation_id=gid,
