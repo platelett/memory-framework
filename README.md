@@ -26,9 +26,16 @@ default_workspace = "/path/to/workspace"
   - `--list`
   - `--raw` (skip memory)
   - `--` (explicit boundary before native client arguments)
-- **Hook-driven live Delta & `/compact` recovery (`magy` & `mcodex`)**:
-  - Both `magy` (`PreInvocation`) and `mcodex` (Codex 0.172+ native `UserPromptSubmit` + `PostCompact` hooks in `$CODEX_HOME/hooks.json`) inject Full memory on Turn 1 / compaction, compact live Delta on external `mem publish` (for both `mainline` and `readonly`), skip self-authored `mem publish` (via `ANTIGRAVITY_CONVERSATION_ID` / `CODEX_SESSION_ID`), preserve `(workspace, profile)` across `/resume`, and pin strictly under `--frozen-manifest`.
-  - Raw `codex` / `codex-subagent` runs without `MEM_CODEX_HOOKS=1` stay 100% inert (`{}` via fast shell guard). Set `MEM_CODEX_NO_HOOKS=1` to force file-backed profile fallback.
+- **Hook-driven live Delta & `/compact` recovery (`magy`, `mcodex` & `mclaude`)**:
+  - All three launchers run the same session engine: Full memory on Turn 1 / compaction, compact live Delta on external `mem publish` (for both `mainline` and `readonly`), nothing on unchanged turns, skip self-authored `mem publish` (via `ANTIGRAVITY_CONVERSATION_ID` / `CODEX_SESSION_ID` / `CLAUDE_CODE_SESSION_ID`), preserve `(workspace, profile)` across `/resume` unless `--profile` is given again, and pin strictly under `--frozen-manifest`.
+  - `magy`: agy `PreInvocation` hook (plugin `plugins/agy-mem`).
+  - `mcodex`: Codex 0.172+ native hooks (`UserPromptSubmit`, `SessionStart(compact)`, `PostCompact`, `PreToolUse`, `SubagentStart`), installed and trusted in `$CODEX_HOME/hooks.json` on launch. Raw `codex` / `codex-subagent` runs without `MEM_CODEX_HOOKS=1` stay 100% inert (`{}` via fast shell guard). Memory is never concatenated into the system prompt: if hooks are disabled for a launch, `mcodex` refuses to start (use `--raw` for Codex without memory).
+  - `mclaude`: Claude Code hooks (`UserPromptSubmit`, `SessionStart(compact)`, `PreToolUse(Agent)`, `SubagentStart`) from a session-only plugin passed with `--plugin-dir` (nothing is installed into `~/.claude`), so `claude --resume` / `--continue` work.
+- **Subagent memory is chosen by the parent** (never inherited by default): `inherit`, `none`, or any store profile.
+  - `mclaude` / `mcodex`: every choice is a subagent type registered for the session only — Claude Code `--agents` (`subagent_type`), Codex `-c agents.<role>.description=...` (`spawn_agent` `agent_type`): `mem-inherit`, `mem-none`, `mem-<profile>`. The client lists them with their descriptions, validates the name, and reports it to `SubagentStart`, which binds the child to exactly that profile — no prompt parsing, no ordering assumptions, parallel launches with different profiles are fine. A `mem-*` type has the generic subagent's tools and model; a user's `--agents` is merged in (theirs win on a name clash).
+  - A spawn with no type or a generic one (Claude Code `general-purpose`; Codex `default` / `explorer` / `worker`, which carry only usage guidance) is denied with the choices. Specialized types (Claude Code `Explore`, `Plan`, your own agents or Codex roles) stay available and start without workspace memory.
+  - Codex: with the default `fork_turns="all"` the child also sees the parent's history and memory (a forked `mem-inherit` child gets no duplicate); `fork_turns="none"` gives a child only its chosen profile.
+  - `magy`: `invoke_subagent` `Prompt` starts with `Memory-Profile: <profile>`; a call without one is denied with the options, and the child receives its profile at its first `PreInvocation`.
 
 ## Core `mem` CLI
 

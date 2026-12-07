@@ -92,7 +92,7 @@ def visible_entries_for_profile(
     return entries
 
 
-def _available_profile_summaries(
+def available_profile_summaries(
     manifest: dict[str, Any],
     *,
     frozen: FrozenManifest | None = None,
@@ -158,7 +158,7 @@ def render_profile_payload(
         snapshot_sha=snap_sha,
         get_cmd_prefix=get_prefix,
         write_confirmation=str(manifest.get("write_confirmation") or "confirm-structural"),
-        available_profiles=_available_profile_summaries(manifest, frozen=frozen),
+        available_profiles=available_profile_summaries(manifest, frozen=frozen),
         injection_id=injection_id,
     )
     visible_entries = [r for r in view.entries if r.binding != "omit"]

@@ -1,4 +1,4 @@
-"""Native Codex (`codex 0.172+`) hook driver (`UserPromptSubmit`, `SessionStart`, `PostCompact`) and installer."""
+"""Native Codex (`codex 0.172+`) hook driver (`UserPromptSubmit`, `SessionStart`, `PostCompact`, `PreToolUse`, `SubagentStart`) and installer."""
 
 from __future__ import annotations
 
@@ -19,12 +19,23 @@ from typing import Any
 from mem.core.errors import FrozenPolicyError, MemError
 from mem.store.io import atomic_write_json, atomic_write_text
 from mem.store.loader import active_frozen_manifest
-from mem.store.runtime import codex_home_lock, state_lock, state_root
+from mem.store.runtime import codex_home_lock, load_conv_state, state_lock, state_root
 
 from .session_engine import (
     MEM_HEADER_RE,
     evaluate_prompt_injection,
     mark_compacted_pending,
+)
+from .subagents import (
+    available_profiles,
+    bind_child,
+    choice_from_role,
+    generic_spawn_problem,
+    memory_role_catalog,
+    memory_roles_text,
+    load_parent_state,
+    own_profile,
+    resolve_choice,
 )
 
 
@@ -55,11 +66,27 @@ CODEX_HOOK_SPECS: tuple[CodexHookSpec, ...] = (
         matcher=None,
         additional_context_limit=None,
     ),
+    CodexHookSpec(
+        event_key="PreToolUse",
+        rpc_event_name="preToolUse",
+        matcher=".*spawn_agent",
+        additional_context_limit=None,
+    ),
+    CodexHookSpec(
+        event_key="SubagentStart",
+        rpc_event_name="subagentStart",
+        matcher=None,
+        additional_context_limit=0,
+    ),
 )
 
 _PINNED_CMD_RE = re.compile(
-    r"""^/bin/sh -c 'if \[ "\$\{MEM_CODEX_HOOKS:-\}" = "1" \]; then exec "[^']+" hook codex (UserPromptSubmit|SessionStart|PostCompact); else PATH=/usr/bin:/bin cat >/dev/null; printf "%s\\n" "\{\}"; fi'$"""
+    r"""^/bin/sh -c 'if \[ "\$\{MEM_CODEX_HOOKS:-\}" = "1" \]; then exec "[^']+" hook codex (UserPromptSubmit|SessionStart|PostCompact|PreToolUse|SubagentStart); else PATH=/usr/bin:/bin cat >/dev/null; printf "%s\\n" "\{\}"; fi'$"""
 )
+
+# Memory choices are `spawn_agent` roles (`agent_type`), see `subagents.py`; the `message` reaches hooks encrypted.
+# Codex's built-in roles add only usage guidance for the parent (no config of their own), so they count as generic.
+GENERIC_ROLES = ("default", "explorer", "worker")
 
 
 class CodexHooksUnsupportedError(MemError):
@@ -260,12 +287,6 @@ def handle_codex_hook(
             "Conflicting hook env: MEM_CODEX_HOOKS=1 cannot run alongside MEM_AGY_HOOKS=1 / MEMORY_AGY_HOOKS=1"
         )
 
-    # P1-8: Native Codex subagents pass a non-empty `agent_id` alongside the parent's `session_id`.
-    # Keep subagent hooks inert so child threads never corrupt parent injection chains, pins, or compaction state!
-    agent_id = str(payload.get("agent_id") or "").strip()
-    if agent_id:
-        return {}
-
     session_id = str(
         payload.get("session_id")
         or payload.get("thread_id")
@@ -273,6 +294,24 @@ def handle_codex_hook(
         or e.get("CODEX_THREAD_ID")
         or "default"
     )
+    root_session_id = session_id
+
+    # P1-8: Native Codex subagents pass a non-empty `agent_id` (their own thread ID) alongside the root `session_id`.
+    # A child is keyed by its own thread ID, so it never touches the parent's injection chain, pins or compaction
+    # state; it stays inert unless its parent chose a profile for it (bound at `SubagentStart`).
+    agent_id = str(payload.get("agent_id") or "").strip()
+    if event == "PreToolUse":
+        return _handle_spawn(payload, spawner=agent_id or session_id, is_root=not agent_id, env=e,
+                             state_base=state_base, frozen_override=frozen_override)
+    if event == "SubagentStart":
+        return _handle_subagent_start(payload, agent_id=agent_id, root_session_id=session_id, env=e,
+                                      state_base=state_base, frozen_override=frozen_override)
+    if agent_id:
+        child_state = load_conv_state("codex", agent_id, state_base)
+        if not child_state.get("profile") or child_state.get("profile") == "none":
+            return {}
+        payload = _child_view(payload, agent_id)
+        session_id = agent_id
 
     if event == "PostCompact":
         _, _, seen_injs, checkpoints, _ = _read_codex_transcript_state(payload)
@@ -303,7 +342,7 @@ def handle_codex_hook(
         injected = evaluate_prompt_injection(
             client="codex",
             conv_id=session_id,
-            root_conv_id=session_id,
+            root_conv_id=root_session_id,
             seen_prof=seen_prof,
             seen_inj=seen_inj,
             seen_injs=seen_injs,
@@ -336,7 +375,7 @@ def handle_codex_hook(
         injected = evaluate_prompt_injection(
             client="codex",
             conv_id=session_id,
-            root_conv_id=session_id,
+            root_conv_id=root_session_id,
             seen_prof=seen_prof,
             seen_inj=seen_inj,
             seen_injs=seen_injs,
@@ -356,6 +395,164 @@ def handle_codex_hook(
         }
 
     return {}
+
+
+def codex_memory_role_overrides(summaries: list[tuple[str, str]]) -> list[str]:
+    """`-c agents.<role>.description=...` overrides registering one `spawn_agent` role per memory choice."""
+    args: list[str] = []
+    for role, desc in memory_role_catalog(summaries):
+        desc += ' With fork_turns="all" it also sees your history and memory.'
+        args += ["-c", f"agents.{role}.description={json.dumps(desc)}"]
+    return args
+
+
+def _spawn_deny(reason: str, known: list[str]) -> dict[str, Any]:
+    roles = memory_roles_text(known)
+    return {
+        "hookSpecificOutput": {
+            "hookEventName": "PreToolUse",
+            "permissionDecision": "deny",
+            "permissionDecisionReason": (
+                f"Memory Framework v4: {reason} Set `agent_type` to the memory role this subagent gets: {roles}. "
+                "With fork_turns=\"all\" (the default) the child also sees your history, including your own memory; "
+                "pass fork_turns=\"none\" for a child that sees only its chosen memory. Roles you defined yourself "
+                "stay available and start without workspace memory."
+            ),
+        }
+    }
+
+
+def _frozen_for(env: dict[str, str], frozen_override: Any | None) -> Any | None:
+    if frozen_override is not None:
+        return frozen_override
+    return active_frozen_manifest(
+        env.get("MEM_FROZEN_MANIFEST") or None,
+        expected_outer_sha256=env.get("MEM_FROZEN_SHA256") or None,
+    )
+
+
+def _handle_spawn(
+    payload: dict[str, Any],
+    *,
+    spawner: str,
+    is_root: bool,
+    env: dict[str, str],
+    state_base: Path | None,
+    frozen_override: Any | None,
+) -> dict[str, Any]:
+    """`PreToolUse` on `spawn_agent`: a generic spawn must pick a memory role (`agent_type = "mem-<profile>"`)."""
+    if not str(payload.get("tool_name") or "").endswith("spawn_agent"):
+        return {}
+    tool_input = payload.get("tool_input") if isinstance(payload.get("tool_input"), dict) else {}
+    agent_type = str(tool_input.get("agent_type") or "").strip()
+    fz = _frozen_for(env, frozen_override)
+    workspace = (env.get("MEM_WORKSPACE") or "").strip() or None
+    spawner_state = load_conv_state("codex", spawner, state_base)
+    known = available_profiles(spawner_state, workspace=workspace, frozen=fz, state_base=state_base)
+    choice = choice_from_role(agent_type)
+    if choice is None:
+        problem = generic_spawn_problem(agent_type, GENERIC_ROLES, field="agent_type")
+        # A role the user defined (own config, model or sandbox) passes and starts without memory.
+        return {} if problem is None else _spawn_deny(problem, known)
+    default_profile = (env.get("MEM_PROFILE") or "").strip() or (fz.profile if fz else "all-lazy")
+    _, reason = resolve_choice(
+        choice,
+        own=own_profile(spawner_state, is_root=is_root, default_profile=default_profile),
+        known=known,
+        frozen=fz,
+    )
+    return _spawn_deny(str(reason), known) if reason else {}
+
+
+def _thread_meta(transcript_path: Any, thread_id: str) -> dict[str, Any]:
+    """Return the `session_meta` payload of `thread_id` from the head of its rollout file (`{}` if absent)."""
+    if not (isinstance(transcript_path, str) and transcript_path.strip()):
+        return {}
+    try:
+        with open(transcript_path, "r", encoding="utf-8", errors="ignore") as fh:
+            for _, line in zip(range(16), fh):
+                try:
+                    obj = json.loads(line)
+                except Exception:
+                    continue
+                if not isinstance(obj, dict) or obj.get("type") != "session_meta":
+                    break
+                pl = obj.get("payload")
+                if isinstance(pl, dict) and pl.get("id") == thread_id:
+                    return pl
+    except OSError:
+        pass
+    return {}
+
+
+def _child_view(payload: dict[str, Any], agent_id: str) -> dict[str, Any]:
+    """Point a child's hook payload at the child's own rollout (never the parent's)."""
+    for key in ("transcript_path", "agent_transcript_path"):
+        if _thread_meta(payload.get(key), agent_id):
+            return {**payload, "transcript_path": payload[key]}
+    return {k: v for k, v in payload.items() if k not in ("transcript_path", "transcriptPath")}
+
+
+def _handle_subagent_start(
+    payload: dict[str, Any],
+    *,
+    agent_id: str,
+    root_session_id: str,
+    env: dict[str, str],
+    state_base: Path | None,
+    frozen_override: Any | None,
+) -> dict[str, Any]:
+    """`SubagentStart`: bind the child to the memory role its parent picked and inject that profile."""
+    choice = choice_from_role(str(payload.get("agent_type") or "").strip())
+    if not agent_id or choice is None:
+        return {}
+    view = _child_view(payload, agent_id)
+    meta = _thread_meta(view.get("transcript_path"), agent_id)
+    source = meta.get("source") if isinstance(meta.get("source"), dict) else {}
+    spawn = (source.get("subagent") or {}).get("thread_spawn") if isinstance(source.get("subagent"), dict) else None
+    spawn = spawn if isinstance(spawn, dict) else {}
+    parent = str(meta.get("parent_thread_id") or spawn.get("parent_thread_id") or root_session_id).strip()
+    fz = _frozen_for(env, frozen_override)
+    parent_state = load_parent_state("codex", parent, state_base)
+    default_profile = (env.get("MEM_PROFILE") or "").strip() or (fz.profile if fz else "all-lazy")
+    profile, reason = resolve_choice(
+        choice,
+        own=own_profile(parent_state, is_root=(parent == root_session_id), default_profile=default_profile),
+        known=[],
+        frozen=fz,
+    )
+    if profile is None:
+        raise FrozenPolicyError(f"Memory Framework v4: {reason}")
+    workspace = str(parent_state.get("workspace") or env.get("MEM_WORKSPACE") or "").strip() or None
+    seen_prof, seen_inj, seen_injs, checkpoints, has_prior_turns = _read_codex_transcript_state(view)
+    bind_child(
+        "codex",
+        agent_id,
+        profile=profile,
+        workspace=workspace,
+        parent_conv=parent,
+        parent_state=parent_state,
+        child_seen_injs=seen_injs,
+        child_checkpoints=checkpoints,
+        frozen=fz,
+        state_base=state_base,
+    )
+    injected = evaluate_prompt_injection(
+        client="codex",
+        conv_id=agent_id,
+        root_conv_id=root_session_id,
+        seen_prof=seen_prof,
+        seen_inj=seen_inj,
+        seen_injs=seen_injs,
+        checkpoints=checkpoints,
+        env=env,
+        frozen=fz,
+        state_base=state_base,
+        has_prior_turns=has_prior_turns,
+    )
+    if not injected:
+        return {}
+    return {"hookSpecificOutput": {"hookEventName": "SubagentStart", "additionalContext": injected}}
 
 
 def _file_sha256(path: Path) -> str | None:
@@ -810,7 +1007,7 @@ def install_codex_hooks(
         if isinstance(features_tbl, dict) and features_tbl.get("hooks") is False:
             raise CodexHooksDisabledError(
                 f"Codex hooks are explicitly disabled (`features.hooks = false`) in {cfg_path}; "
-                "enable hooks or run with MEM_CODEX_NO_HOOKS=1."
+                "enable hooks, or run `mcodex --raw` for Codex without memory."
             )
 
         # Validate existing hooks.json shape BEFORE writing (P2-1: never clobber unexpected JSON shapes!)

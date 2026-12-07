@@ -20,14 +20,15 @@ from pathlib import Path
 from typing import Any, Iterator, TextIO
 
 from mem.core.errors import FrozenPolicyError, MemError
+from mem.drivers.claude_hooks import claude_memory_agents, prepare_claude_plugin_dir
 from mem.drivers.codex_hooks import (
-    CodexHooksDisabledError,
     CodexHooksUnsupportedError,
     are_codex_hooks_trusted,
+    codex_memory_role_overrides,
     install_codex_hooks,
 )
-from mem.drivers.shared import prepare_session_payload
-from mem.store.io import atomic_write_json, atomic_write_text
+from mem.drivers.shared import available_profile_summaries, prepare_session_payload
+from mem.store.io import atomic_write_json
 from mem.store.loader import (
     FrozenManifest,
     active_frozen_manifest,
@@ -84,6 +85,7 @@ STALE_SESSION_ENV_KEYS = (
     "MEM_WORKSPACE",
     "MEM_AGY_HOOKS",
     "MEM_CODEX_HOOKS",
+    "MEM_CLAUDE_HOOKS",
     "MEM_CONVERSATION_ID",
     "MEM_LAUNCH_NONCE",
     "MEM_EXPLICIT_PROFILE",
@@ -91,6 +93,7 @@ STALE_SESSION_ENV_KEYS = (
     "ANTIGRAVITY_CONVERSATION_ID",
     "CODEX_SESSION_ID",
     "CODEX_THREAD_ID",
+    "CLAUDE_CODE_SESSION_ID",
     "MEMORY_AGY_HOOKS",
     "MEMORY_FRAMEWORK_ROOT",
     "MEMORY_WORKSPACE",
@@ -1089,214 +1092,32 @@ def _clean_child_env(base_env: dict[str, str], *, keep_frozen: bool = True) -> d
     return env
 
 
-def _pid_is_alive(pid: int) -> bool:
-    if pid <= 0:
-        return False
-    try:
-        os.kill(pid, 0)
-        return True
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-
-
-def _is_launcher_artifact_name(name: str, suffix: str) -> int | None:
-    """Return owner PID if filename strictly matches `mem-<pid>-<8hex><suffix>`, else None."""
-    if not (name.startswith("mem-") and name.endswith(suffix)):
-        return None
-    stem = name[len("mem-") : -len(suffix)]
-    parts = stem.split("-")
-    if len(parts) != 2:
-        return None
-    pid_s, hex_s = parts
-    if not (pid_s.isascii() and pid_s.isdigit() and len(hex_s) == 8 and all(c in "0123456789abcdef" for c in hex_s)):
-        return None
-    return int(pid_s)
-
-
-def _reclaim_stale_files(
-    directory: Path,
-    *,
-    suffix: str,
-    require_symlink_into: Path | None = None,
-) -> None:
-    """Reclaim ONLY verified launcher-owned artifacts whose owning PID has exited (never touch live or user files)."""
-    if not directory.is_dir():
-        return
-    managed_root = require_symlink_into.resolve() if require_symlink_into is not None else None
-    for p in directory.iterdir():
-        pid = _is_launcher_artifact_name(p.name, suffix)
-        if pid is None:
-            continue
-        if managed_root is not None:
-            if not p.is_symlink():
-                continue
-            try:
-                target = p.resolve(strict=False)
-                if managed_root not in target.parents:
-                    continue
-            except OSError:
-                continue
-        if _pid_is_alive(pid):
-            continue
-        try:
-            p.unlink(missing_ok=True)
-        except OSError:
-            pass
-
-
-def _extract_codex_native_profile(remaining: list[str]) -> tuple[str | None, list[str]]:
-    """Extract a native Codex `-p`/`--profile` option from `remaining` so memory composes cleanly without collision."""
-    out: list[str] = []
-    native_prof: str | None = None
-    i = 0
-    while i < len(remaining):
-        tok = remaining[i]
-        if tok == "--":
-            out.extend(remaining[i:])
-            break
-        if tok in ("-p", "--profile") and i + 1 < len(remaining):
-            native_prof = remaining[i + 1]
-            i += 2
-            continue
-        if tok.startswith("--profile="):
-            native_prof = tok.split("=", 1)[1]
-            i += 1
-            continue
-        if tok.startswith("-p") and len(tok) > 2:
-            native_prof = tok[2:]
-            i += 1
-            continue
-        out.append(tok)
-        i += 1
-    return native_prof, out
-
-
-def _toml_literal(val: Any) -> str:
-    if isinstance(val, bool):
-        return "true" if val else "false"
-    if isinstance(val, (int, float)):
-        return str(val)
-    if isinstance(val, str):
-        return json.dumps(val, ensure_ascii=False)
-    if isinstance(val, list):
-        return "[" + ", ".join(_toml_literal(x) for x in val) + "]"
-    if isinstance(val, dict):
-        inner = ", ".join(f"{json.dumps(str(k))} = {_toml_literal(v)}" for k, v in val.items())
-        return "{" + inner + "}"
-    return json.dumps(str(val), ensure_ascii=False)
-
-
-def _toml_key(key: str) -> str:
-    if key and all(c.isascii() and (c.isalnum() or c in ("_", "-")) for c in key):
-        return key
-    return json.dumps(key, ensure_ascii=False)
-
-
-def _dump_toml_table(data: dict[str, Any], prefix: tuple[str, ...] = ()) -> list[str]:
-    """Serialize a TOML dict strictly emitting all non-table keys BEFORE any `[table]` headers."""
-    lines: list[str] = []
-    subtables: list[tuple[str, dict[str, Any]]] = []
-    for k, v in data.items():
-        if isinstance(v, dict):
-            subtables.append((str(k), v))
-        else:
-            lines.append(f"{_toml_key(str(k))} = {_toml_literal(v)}")
-    for k, sub in subtables:
-        header = ".".join(_toml_key(p) for p in (*prefix, k))
-        lines.append("")
-        lines.append(f"[{header}]")
-        lines.extend(_dump_toml_table(sub, (*prefix, k)))
-    return lines
-
-
-def _load_codex_profile_overlay(codex_home: Path, native_prof: str | None) -> dict[str, Any]:
-    """Load effective Codex settings & developer_instructions from `$CODEX_HOME/config.toml` and optional native profile."""
-    overlay: dict[str, Any] = {}
-    base_inst = ""
-    found_native = native_prof is None
+def _codex_profile_disables_hooks(codex_home: Path, native_prof: str | None) -> bool:
+    """True if `$CODEX_HOME/config.toml` or the selected native Codex profile sets `features.hooks = false`."""
+    layers: list[dict[str, Any]] = []
     cfg = codex_home / "config.toml"
     if cfg.is_file():
         try:
             parsed = tomllib.loads(cfg.read_text(encoding="utf-8"))
-        except Exception as exc:
-            if native_prof is not None:
-                raise MemError(f"Failed to parse {cfg} while loading Codex profile {native_prof!r}: {exc}") from exc
+        except Exception:
             parsed = {}
-        existing = parsed.get("developer_instructions")
-        if isinstance(existing, str) and existing.strip():
-            base_inst = existing.strip()
-        if native_prof:
-            profs = parsed.get("profiles")
-            if isinstance(profs, dict) and native_prof in profs:
-                if not isinstance(profs[native_prof], dict):
-                    raise MemError(f"Malformed Codex profile {native_prof!r} in {cfg}")
-                overlay.update(profs[native_prof])
-                found_native = True
+        layers.append(parsed)
+        profs = parsed.get("profiles")
+        if native_prof and isinstance(profs, dict) and isinstance(profs.get(native_prof), dict):
+            layers.append(profs[native_prof])
     if native_prof:
         standalone = codex_home / f"{native_prof}.config.toml"
         if standalone.is_file():
             try:
-                sp = tomllib.loads(standalone.read_text(encoding="utf-8"))
-            except Exception as exc:
-                raise MemError(f"Failed to parse Codex profile file {standalone}: {exc}") from exc
-            if not isinstance(sp, dict):
-                raise MemError(f"Malformed Codex profile file {standalone}")
-            overlay.update(sp)
-            found_native = True
-    if not found_native:
-        raise MemError(f"Requested Codex profile {native_prof!r} not found in {codex_home}")
-    if isinstance(overlay.get("developer_instructions"), str) and overlay["developer_instructions"].strip():
-        base_inst = overlay["developer_instructions"].strip()
-    overlay["_base_developer_instructions"] = base_inst
-    return overlay
-
-
-def _prepare_codex_profile_file(
-    instructions: str,
-    env: dict[str, str],
-    *,
-    native_profile: str | None = None,
-    frozen_mode: bool = False,
-) -> str:
-    codex_home = Path(env.get("CODEX_HOME") or (Path.home() / ".codex")).expanduser().resolve()
-    codex_home.mkdir(parents=True, exist_ok=True)
-    profiles_dir = state_root() / "codex_profiles"
-    profiles_dir.mkdir(parents=True, exist_ok=True)
-
-    if not frozen_mode:
-        _reclaim_stale_files(profiles_dir, suffix=".config.toml")
-        _reclaim_stale_files(codex_home, suffix=".config.toml", require_symlink_into=profiles_dir)
-
-    overlay = _load_codex_profile_overlay(codex_home, native_profile)
-    base_inst = "" if frozen_mode else str(overlay.pop("_base_developer_instructions", "") or "")
-    overlay.pop("_base_developer_instructions", None)
-    overlay.pop("developer_instructions", None)
-    mem_clean = instructions.strip()
-    composed = (base_inst + "\n\n" + mem_clean + "\n") if (base_inst and mem_clean) else ((mem_clean or base_inst) + "\n")
-
-    merged: dict[str, Any] = {"developer_instructions": composed, **overlay}
-    lines = _dump_toml_table(merged)
-
-    profile_name = f"mem-{os.getpid()}-{uuid.uuid4().hex[:8]}"
-    profile_path = profiles_dir / f"{profile_name}.config.toml"
-    atomic_write_text(profile_path, "\n".join(lines) + "\n", mode=0o600)
-
-    reg_link = codex_home / f"{profile_name}.config.toml"
-    if os.path.lexists(reg_link):
-        reg_link.unlink()
-    reg_link.symlink_to(profile_path.resolve())
-    return profile_name
-
-
-def _prepare_claude_prompt_file(instructions: str) -> Path:
-    prompts_dir = state_root() / "claude_prompts"
-    prompts_dir.mkdir(parents=True, exist_ok=True)
-    _reclaim_stale_files(prompts_dir, suffix=".md")
-    prompt_path = prompts_dir / f"mem-{os.getpid()}-{uuid.uuid4().hex[:8]}.md"
-    atomic_write_text(prompt_path, instructions.strip() + "\n", mode=0o600)
-    return prompt_path
+                layers.append(tomllib.loads(standalone.read_text(encoding="utf-8")))
+            except Exception:
+                pass
+    disabled = False
+    for layer in layers:
+        feats = layer.get("features")
+        if isinstance(feats, dict) and "hooks" in feats:
+            disabled = feats["hooks"] is False
+    return disabled
 
 
 def _claude_is_resuming(remaining: list[str]) -> bool:
@@ -1398,6 +1219,48 @@ def _agy_is_resuming(remaining: list[str]) -> bool:
     return False
 
 
+def _merge_claude_agents(ours: dict[str, Any], remaining: list[str]) -> tuple[dict[str, Any], list[str]]:
+    """Fold a user's own `--agents <json-or-file>` into ours (theirs win on a name clash); return the other args."""
+    merged = dict(ours)
+    rest: list[str] = []
+    i = 0
+    while i < len(remaining):
+        tok = remaining[i]
+        if tok == "--":
+            rest.extend(remaining[i:])
+            break
+        value: str | None = None
+        if tok == "--agents" and i + 1 < len(remaining):
+            value, i = remaining[i + 1], i + 2
+        elif tok.startswith("--agents="):
+            value, i = tok.split("=", 1)[1], i + 1
+        else:
+            rest.append(tok)
+            i += 1
+            continue
+        try:
+            theirs = json.loads(value)
+        except ValueError:
+            try:
+                theirs = json.loads(Path(value).expanduser().read_text(encoding="utf-8"))
+            except (OSError, ValueError) as exc:
+                raise MemError(f"Cannot read --agents {value!r}: {exc}") from exc
+        if not isinstance(theirs, dict):
+            raise MemError("--agents must be a JSON object")
+        merged.update(theirs)
+    return merged, rest
+
+
+def _profile_summaries(workspace: Path | str | None, frozen: Any | None) -> list[tuple[str, str]]:
+    """`(profile, title)` for every profile a subagent may be given in this session."""
+    manifest = load_published_manifest(
+        repo_root=None if frozen is not None else workspace,
+        shared_only=frozen is not None,
+        frozen=frozen,
+    )
+    return available_profile_summaries(manifest, frozen=frozen)
+
+
 def _ensure_mem_on_path(env: dict[str, str]) -> None:
     """PREPEND the directory containing this package's `mem` CLI onto `env['PATH']` (audit P1-6)."""
     bin_dir = ""
@@ -1492,112 +1355,80 @@ def run_client_launcher(client: str, argv: list[str] | None = None) -> int:
     env.update({k: str(v) for k, v in (payload.get("env") or {}).items()})
     counts = payload.get("counts") or {}
 
-    if client == "agy":
+    def _begin_hook_session() -> None:
         _ensure_mem_on_path(env)
-        sys.stderr.write(
-            f"[mem v4] {client} | store={payload['store']} profile={chosen.profile} mode={eff_mode} "
-            f"(pin={counts.get('pin', 0)} preload={counts.get('preload', 0)} on-demand={counts.get('on_demand', 0)})\n"
-        )
-        sys.stderr.flush()
-        env["MEM_AGY_HOOKS"] = "1"
+        env[f"MEM_{client.upper()}_HOOKS"] = "1"
         env["MEM_OWNER_PID"] = str(os.getpid())
         env["MEM_LAUNCH_NONCE"] = uuid.uuid4().hex
         if explicit_profile is not None:
             env["MEM_EXPLICIT_PROFILE"] = "1"
-        os.execvpe(client_bin, [client_bin, *remaining], env)
 
-    instructions = str(payload.get("instructions") or "")
-    if client == "codex":
-        codex_home = Path(env.get("CODEX_HOME") or (Path.home() / ".codex")).expanduser().resolve()
-        profiles_dir = state_root() / "codex_profiles"
-        if frozen is None:
-            _reclaim_stale_files(profiles_dir, suffix=".config.toml")
-            _reclaim_stale_files(codex_home, suffix=".config.toml", require_symlink_into=profiles_dir)
-
-        insp = _codex_launch_inspection(remaining)
-        eff_cwd = insp["cwd"] or Path.cwd().resolve()
-        native_prof_disabled_hooks = False
-        if insp["native_profile"]:
-            try:
-                ov = _load_codex_profile_overlay(codex_home, insp["native_profile"])
-                if isinstance(ov.get("features"), dict) and ov["features"].get("hooks") is False:
-                    native_prof_disabled_hooks = True
-            except MemError:
-                pass
-
-        use_hooks = False
-        hooks_blocked_by_cfg = bool(
-            env.get("MEM_CODEX_NO_HOOKS") == "1" or insp["hooks_disabled_flag"] or native_prof_disabled_hooks
-        )
-        fresh_none = bool(chosen.profile == "none" and not insp["is_resume_or_fork"] and frozen is None)
-        if not hooks_blocked_by_cfg:
-            if frozen is not None:
-                use_hooks = are_codex_hooks_trusted(
-                    codex_home,
-                    codex_bin=client_bin,
-                    cwd=eff_cwd,
-                    use_cache=False,
-                    strict_no_extra_hooks=True,
-                )
-            elif are_codex_hooks_trusted(codex_home, codex_bin=client_bin, cwd=eff_cwd, use_cache=True):
-                use_hooks = True
-            elif not fresh_none:
-                try:
-                    install_codex_hooks(
-                        codex_home,
-                        codex_bin=client_bin,
-                        cwd=eff_cwd,
-                        respect_disabled=True,
-                    )
-                    use_hooks = True
-                except (CodexHooksUnsupportedError, CodexHooksDisabledError) as exc:
-                    sys.stderr.write(f"[mem v4] codex hooks unavailable ({exc}); falling back to profile file.\n")
-                    sys.stderr.flush()
-                    use_hooks = False
-
-        hook_label = "hooks=on" if use_hooks else ("hooks=none" if fresh_none else "hooks=fallback")
-        sys.stderr.write(
-            f"[mem v4] {client} | store={payload['store']} profile={chosen.profile} mode={eff_mode} {hook_label} "
-            f"(pin={counts.get('pin', 0)} preload={counts.get('preload', 0)} on-demand={counts.get('on_demand', 0)})\n"
-        )
-        sys.stderr.flush()
-
-        if use_hooks:
-            _ensure_mem_on_path(env)
-            env["MEM_CODEX_HOOKS"] = "1"
-            env["MEM_OWNER_PID"] = str(os.getpid())
-            env["MEM_LAUNCH_NONCE"] = uuid.uuid4().hex
-            if explicit_profile is not None:
-                env["MEM_EXPLICIT_PROFILE"] = "1"
-            os.execvpe(client_bin, [client_bin, *remaining], env)
-
-        if chosen.profile == "none" or not instructions.strip():
-            os.execvpe(client_bin, [client_bin, *remaining], env)
-        native_prof, fwd_remaining = _extract_codex_native_profile(remaining)
-        codex_profile = _prepare_codex_profile_file(
-            instructions,
-            env,
-            native_profile=native_prof,
-            frozen_mode=(frozen is not None),
-        )
-        os.execvpe(client_bin, [client_bin, "--profile", codex_profile, *fwd_remaining], env)
-
-    if client == "claude":
+    if client == "agy":
         sys.stderr.write(
             f"[mem v4] {client} | store={payload['store']} profile={chosen.profile} mode={eff_mode} "
             f"(pin={counts.get('pin', 0)} preload={counts.get('preload', 0)} on-demand={counts.get('on_demand', 0)})\n"
         )
         sys.stderr.flush()
-        if _claude_is_resuming(remaining):
+        _begin_hook_session()
+        os.execvpe(client_bin, [client_bin, *remaining], env)
+
+    if client == "codex":
+        codex_home = Path(env.get("CODEX_HOME") or (Path.home() / ".codex")).expanduser().resolve()
+        insp = _codex_launch_inspection(remaining)
+        eff_cwd = insp["cwd"] or Path.cwd().resolve()
+        if insp["hooks_disabled_flag"] or _codex_profile_disables_hooks(codex_home, insp["native_profile"]):
             raise MemError(
-                "Claude CLI reuses the original session's prompt snapshot on `--continue`/`--resume` "
-                "and ignores newly injected memory profiles. Use `mclaude --raw ...` to resume unchanged, "
-                "or start a new Claude session to bind a new memory profile."
+                "mcodex injects memory through Codex hooks, but hooks are disabled for this launch "
+                "(`--disable hooks`, `-c features.hooks=false`, or `features.hooks = false` in the Codex config). "
+                "Enable hooks, or use `mcodex --raw ...` to run Codex without memory."
             )
-        if chosen.profile == "none" or not instructions.strip():
+        fresh_none = bool(chosen.profile == "none" and not insp["is_resume_or_fork"] and frozen is None)
+        if frozen is not None:
+            if not are_codex_hooks_trusted(
+                codex_home, codex_bin=client_bin, cwd=eff_cwd, use_cache=False, strict_no_extra_hooks=True
+            ):
+                raise FrozenPolicyError(
+                    f"Frozen mcodex needs exactly the mem Codex hooks, installed and trusted, in {codex_home} "
+                    "(no other enabled hooks). Run `mem install-hooks codex` outside frozen mode first."
+                )
+            use_hooks = True
+        elif are_codex_hooks_trusted(codex_home, codex_bin=client_bin, cwd=eff_cwd, use_cache=True):
+            use_hooks = True
+        elif fresh_none:
+            use_hooks = False
+        else:
+            try:
+                install_codex_hooks(codex_home, codex_bin=client_bin, cwd=eff_cwd, respect_disabled=True)
+            except CodexHooksUnsupportedError as exc:
+                raise MemError(f"mcodex needs Codex 0.172+ with hooks: {exc}") from exc
+            use_hooks = True
+
+        sys.stderr.write(
+            f"[mem v4] {client} | store={payload['store']} profile={chosen.profile} mode={eff_mode} "
+            f"{'hooks=on' if use_hooks else 'hooks=none'} "
+            f"(pin={counts.get('pin', 0)} preload={counts.get('preload', 0)} on-demand={counts.get('on_demand', 0)})\n"
+        )
+        sys.stderr.flush()
+        if not use_hooks:
             os.execvpe(client_bin, [client_bin, *remaining], env)
-        prompt_path = _prepare_claude_prompt_file(instructions)
-        os.execvpe(client_bin, [client_bin, "--append-system-prompt-file", str(prompt_path), *remaining], env)
+        _begin_hook_session()
+        # Every memory profile becomes a `spawn_agent` role (`agent_type`) for this session only.
+        roles = codex_memory_role_overrides(_profile_summaries(chosen.workspace, frozen))
+        os.execvpe(client_bin, [client_bin, *roles, *remaining], env)
+
+    if client == "claude":
+        sys.stderr.write(
+            f"[mem v4] {client} | store={payload['store']} profile={chosen.profile} mode={eff_mode} hooks=on "
+            f"(pin={counts.get('pin', 0)} preload={counts.get('preload', 0)} on-demand={counts.get('on_demand', 0)})\n"
+        )
+        sys.stderr.flush()
+        # Per-turn Full/Delta/compaction recovery through a session-only plugin, so `--resume`/`--continue`
+        # keep (or, with an explicit --profile, switch) the conversation's profile.
+        _begin_hook_session()
+        # Every memory choice becomes a subagent type (`subagent_type`) for this session only.
+        agents, rest = _merge_claude_agents(claude_memory_agents(_profile_summaries(chosen.workspace, frozen)), remaining)
+        argv = [client_bin, "--plugin-dir", str(prepare_claude_plugin_dir()), "--agents", json.dumps(agents), *rest]
+        os.execvpe(client_bin, argv, env)
 
     raise MemError(f"Unsupported client: {client}")
 

@@ -14,7 +14,10 @@ from mem import API_VERSION, __version__
 from mem.core.errors import FrozenPolicyError, MemError
 from mem.core.search import bm25_search
 from mem.drivers.agy import handle_agy_hook
-from mem.drivers.codex_hooks import handle_codex_hook, install_codex_hooks
+from mem.drivers.claude_hooks import CLAUDE_HOOK_EVENTS, handle_claude_hook
+from mem.drivers.codex_hooks import CODEX_HOOK_SPECS, handle_codex_hook, install_codex_hooks
+
+CODEX_HOOK_EVENTS = tuple(spec.event_key for spec in CODEX_HOOK_SPECS)
 from mem.drivers.shared import (
     execute_get,
     prepare_session_payload,
@@ -513,22 +516,25 @@ def _cmd_hook(args: argparse.Namespace) -> int:
         resp = handle_agy_hook(args.event, payload, frozen_override=frozen)
         print(json.dumps(resp, ensure_ascii=False))
         return 0
-    if args.client == "codex":
-        if args.event not in ("UserPromptSubmit", "SessionStart", "PostCompact"):
-            raise MemError(f"Unsupported codex hook event: {args.event}")
+    if args.client in ("codex", "claude"):
+        events = CODEX_HOOK_EVENTS if args.client == "codex" else CLAUDE_HOOK_EVENTS
+        if args.event not in events:
+            raise MemError(f"Unsupported {args.client} hook event: {args.event}")
+        handler = handle_codex_hook if args.client == "codex" else handle_claude_hook
         # P0-1: Codex 0.172 ONLY blocks UserPromptSubmit on exit code 2 + non-empty stderr (exit 3 fails open!).
+        # Claude Code treats exit 2 the same way (block the prompt / the tool call, show stderr).
         # Translate frozen-verification, policy, and required-state errors into exit 2 + stderr at the CLI boundary.
-        hooks_active = os.environ.get("MEM_CODEX_HOOKS") == "1"
+        hooks_active = os.environ.get(f"MEM_{args.client.upper()}_HOOKS") == "1"
         frozen_env = bool(os.environ.get("MEM_FROZEN_MANIFEST") or args.frozen_manifest)
         try:
             frozen = _active_frozen(args)
             raw = sys.stdin.read().strip()
             payload = json.loads(raw) if raw else {}
-            resp = handle_codex_hook(args.event, payload, frozen_override=frozen)
+            resp = handler(args.event, payload, frozen_override=frozen)
             print(json.dumps(resp, ensure_ascii=False))
             return 0
         except Exception as exc:
-            if (hooks_active or frozen_env) and args.event in ("UserPromptSubmit", "SessionStart"):
+            if (hooks_active or frozen_env) and args.event in ("UserPromptSubmit", "SessionStart", "PreToolUse", "SubagentStart"):
                 print(f"ERROR: {exc}", file=sys.stderr)
                 return 2
             raise
@@ -666,11 +672,21 @@ def build_parser() -> argparse.ArgumentParser:
     p_hb.add_argument("--json", action="store_true")
     p_hb.set_defaults(func=_cmd_heartbeat)
 
-    p_hk = sub.add_parser("hook", help="Client hook runner (gated by MEM_AGY_HOOKS=1 / MEM_CODEX_HOOKS=1)")
-    p_hk.add_argument("client", choices=["agy", "codex"])
+    p_hk = sub.add_parser(
+        "hook", help="Client hook runner (gated by MEM_AGY_HOOKS=1 / MEM_CODEX_HOOKS=1 / MEM_CLAUDE_HOOKS=1)"
+    )
+    p_hk.add_argument("client", choices=["agy", "codex", "claude"])
     p_hk.add_argument(
         "event",
-        choices=["PreInvocation", "PreToolUse", "PostToolUse", "UserPromptSubmit", "SessionStart", "PostCompact"],
+        choices=[
+            "PreInvocation",
+            "PreToolUse",
+            "PostToolUse",
+            "UserPromptSubmit",
+            "SessionStart",
+            "PostCompact",
+            "SubagentStart",
+        ],
     )
     p_hk.set_defaults(func=_cmd_hook)
 
