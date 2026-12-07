@@ -145,11 +145,55 @@ def _read_default_workspace_from_config() -> str:
 def _members_from_workspace_toml(root: Path) -> list[Path]:
     wdata = load_workspace_manifest(root)
     out: list[Path] = []
+    seen: set[Path] = set()
+    root_res = root.resolve()
+    if (root_res / ".memory" / "memory.toml").is_file():
+        out.append(root_res)
+        seen.add(root_res)
     for rel in wdata.get("members") or []:
         m = (root / str(rel)).resolve()
+        if m in seen:
+            continue
         if (m / ".memory" / "memory.toml").is_file():
             out.append(m)
+            seen.add(m)
     return out
+
+
+def _try_workspace_toml_members(root: Path) -> list[Path]:
+    """Resolve `workspace.toml` members (+ optional root store); fall back to healthy root store if manifest is corrupt."""
+    has_root_store = (root / ".memory" / "memory.toml").is_file()
+    try:
+        members = _members_from_workspace_toml(root)
+    except (MemError, OSError, ValueError, RuntimeError) as exc:
+        if has_root_store:
+            sys.stderr.write(
+                f"[mem] warning: ignoring corrupt workspace.toml at {root / 'workspace.toml'} ({exc}); "
+                f"falling back to root store {root}\n"
+            )
+            return [root.resolve()]
+        raise
+    if members:
+        return members
+    return [root.resolve()] if has_root_store else []
+
+
+def _has_declared_workspace_members(ws: Path) -> bool:
+    """True if `ws` is a `workspace.toml` root declaring at least one distinct member path."""
+    if not (ws / "workspace.toml").is_file():
+        return False
+    try:
+        wdata = load_workspace_manifest(ws)
+    except (MemError, OSError, ValueError, RuntimeError):
+        return False
+    root_res = ws.resolve()
+    for rel in wdata.get("members") or []:
+        try:
+            if (ws / str(rel)).resolve() != root_res:
+                return True
+        except (OSError, ValueError, RuntimeError):
+            return True
+    return False
 
 
 def discover_launch_workspaces(
@@ -157,35 +201,42 @@ def discover_launch_workspaces(
     explicit_workspace: str | None = None,
     cwd: Path | None = None,
 ) -> list[Path]:
-    """Discover v4 `.memory/memory.toml` workspaces via `--mem-ws`, cwd walk-up, or `~/.config/mem/config.toml`."""
+    """Discover v4 `.memory/memory.toml` workspaces via `--mem-ws`, cwd walk-up, or `~/.config/mem/config.toml`.
+
+    When a directory contains both `workspace.toml` and a root `.memory/memory.toml` (e.g. a
+    `workspace-leader` store), `workspace.toml` is expanded into `[root, *members]` so both the root
+    leader store (first) and every declared member store remain directly launchable with native local
+    entries and mainline write targets. A corrupt `workspace.toml` falls back to a healthy root store.
+    Use `<root-store>:<imported-store>:<profile>` for an explicit root-scoped shared-only view.
+    """
     if explicit_workspace:
         p = Path(explicit_workspace).expanduser().resolve()
-        if (p / ".memory" / "memory.toml").is_file():
-            return [p]
         if (p / "workspace.toml").is_file():
-            members = _members_from_workspace_toml(p)
+            members = _try_workspace_toml_members(p)
             if members:
                 return members
+        if (p / ".memory" / "memory.toml").is_file():
+            return [p]
         raise MemError(f"No v4 `.memory/memory.toml` or `workspace.toml` found at {p}")
 
     cur = (cwd or Path.cwd()).expanduser().resolve()
     for cand in (cur, *cur.parents):
-        if (cand / ".memory" / "memory.toml").is_file():
-            return [cand]
         if (cand / "workspace.toml").is_file():
-            members = _members_from_workspace_toml(cand)
+            members = _try_workspace_toml_members(cand)
             if members:
                 return members
+        if (cand / ".memory" / "memory.toml").is_file():
+            return [cand]
 
     fallback = _read_default_workspace_from_config()
     if fallback:
         fp = Path(fallback).expanduser().resolve()
-        if (fp / ".memory" / "memory.toml").is_file():
-            return [fp]
         if (fp / "workspace.toml").is_file():
-            members = _members_from_workspace_toml(fp)
+            members = _try_workspace_toml_members(fp)
             if members:
                 return members
+        if (fp / ".memory" / "memory.toml").is_file():
+            return [fp]
     return []
 
 
@@ -248,11 +299,20 @@ def collect_choices(
     imported_items: list[ChoiceItem] = []
     default_ws = workspaces[0]
     default_store = ""
+    load_errors: list[tuple[Path, Exception]] = []
 
     for ws in workspaces:
-        store_id, profs = _published_profiles_for_workspace(ws)
+        try:
+            store_id, profs = _published_profiles_for_workspace(ws)
+        except (MemError, OSError) as exc:
+            if not multi:
+                raise
+            load_errors.append((ws, exc))
+            sys.stderr.write(f"[mem] warning: skipping unreadable workspace member {ws}: {exc}\n")
+            continue
         if not default_store:
             default_store = store_id
+            default_ws = ws
         for pid in sorted(profs.keys()):
             pmeta = (profs[pid] or {}).get("profile") or {}
             if bool(pmeta.get("built_in", pid in {"all-lazy", "all-eager", "none"})):
@@ -281,6 +341,9 @@ def collect_choices(
                     built_in=False,
                 )
             )
+
+    if not default_store and load_errors:
+        raise load_errors[0][1]
 
     builtin_items = [
         ChoiceItem(
@@ -318,40 +381,74 @@ def resolve_explicit_choice(
         raise MemError(f"Cannot resolve --profile {spec!r}: no v4 `.memory/memory.toml` store found.")
 
     catalog_by_ws: list[tuple[Path, str, dict[str, dict[str, Any]]]] = []
+    load_errors: list[tuple[Path, Exception]] = []
     for ws in workspaces:
-        sid, profs = _published_profiles_for_workspace(ws)
+        try:
+            sid, profs = _published_profiles_for_workspace(ws)
+        except (MemError, OSError) as exc:
+            if len(workspaces) == 1:
+                raise
+            load_errors.append((ws, exc))
+            sys.stderr.write(f"[mem] warning: skipping unreadable workspace member {ws}: {exc}\n")
+            continue
         catalog_by_ws.append((ws, sid, profs))
+    if not catalog_by_ws and load_errors:
+        raise load_errors[0][1]
 
-    # 1. Exact `<store>:<profile>` match against member store ID (supports `cannbench:all-eager` & `cannbench:xpu-arch:arch-explore`)
+    # 1. Exact `<store>:<profile>` match against member store ID (supports `cannbench:all-eager` & `ws-root:cannbench:op-dev`).
+    # Fail closed if multiple workspace members share the same store ID and both provide the target profile.
     if ":" in spec:
         head, tail = spec.split(":", 1)
+        matches: list[ChoiceItem] = []
         for ws, sid, profs in catalog_by_ws:
             if sid == head and tail in profs:
                 pmeta = (profs[tail] or {}).get("profile") or {}
+                matches.append(
+                    ChoiceItem(
+                        store=sid,
+                        workspace=ws,
+                        profile=tail,
+                        title=str(pmeta.get("title") or tail),
+                        group=sid,
+                        built_in=bool(pmeta.get("built_in", False)),
+                    )
+                )
+        if len(matches) > 1:
+            locs = ", ".join(str(m.workspace) for m in matches)
+            raise MemError(
+                f"Ambiguous qualified profile {spec!r}: duplicate store ID {head!r} found in [{locs}]. "
+                "Use distinct store IDs or pass --mem-ws <member_dir>."
+            )
+        if len(matches) == 1:
+            return matches[0]
+
+    # 2. Direct profile key match across member stores (first matching member wins).
+    # In multi-member workspaces (including a workspace.toml root whose declared member(s) are
+    # missing/unreadable), NEVER fall back to an imported `<member>:<prof>` key inside another
+    # store — callers wanting the root-scoped imported view must pass `<root-store>:<member>:<prof>`
+    # (matched in Step 1 above).
+    is_multi_context = len(workspaces) > 1 or (
+        len(workspaces) == 1 and _has_declared_workspace_members(workspaces[0])
+    )
+    if not (":" in spec and is_multi_context):
+        for ws, sid, profs in catalog_by_ws:
+            if spec in profs:
+                pmeta = (profs[spec] or {}).get("profile") or {}
                 return ChoiceItem(
                     store=sid,
                     workspace=ws,
-                    profile=tail,
-                    title=str(pmeta.get("title") or tail),
+                    profile=spec,
+                    title=str(pmeta.get("title") or spec),
                     group=sid,
                     built_in=bool(pmeta.get("built_in", False)),
                 )
 
-    # 2. Direct profile key match across member stores (first matching member wins)
-    for ws, sid, profs in catalog_by_ws:
-        if spec in profs:
-            pmeta = (profs[spec] or {}).get("profile") or {}
-            return ChoiceItem(
-                store=sid,
-                workspace=ws,
-                profile=spec,
-                title=str(pmeta.get("title") or spec),
-                group=sid,
-                built_in=bool(pmeta.get("built_in", False)),
-            )
-
     avail = sorted({f"{sid}:{p}" if len(catalog_by_ws) > 1 else p for _, sid, profs in catalog_by_ws for p in profs})
-    raise MemError(f"Unknown memory profile {spec!r}. Available: {', '.join(avail[:20])}")
+    err_hint = ""
+    if load_errors:
+        bad = "; ".join(f"{w}: {e}" for w, e in load_errors)
+        err_hint = f" (skipped unreadable member(s): {bad})"
+    raise MemError(f"Unknown memory profile {spec!r}. Available: {', '.join(avail[:20])}{err_hint}")
 
 
 def _last_choice_path(base: Path | None = None) -> Path:

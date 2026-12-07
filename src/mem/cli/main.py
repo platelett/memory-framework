@@ -43,22 +43,73 @@ from mem.store.runtime import (
 )
 
 
-def _default_workspace(arg_ws: str | None, *, allow_workspace_toml: bool = False) -> Path:
-    if arg_ws:
-        return Path(arg_ws).expanduser().resolve()
-    cur = Path.cwd().resolve()
-    for cand in (cur, *cur.parents):
-        if (cand / ".memory" / "memory.toml").is_file():
-            return cand
-        if allow_workspace_toml and (cand / "workspace.toml").is_file():
-            return cand
-    # Check active agy/codex conversation's preserved workspace before falling back to launcher MEM_WORKSPACE (P1!)
+def _active_session_store() -> Path | None:
+    """Resolve active agy/codex conversation's preserved store or launcher MEM_WORKSPACE if valid."""
     pref_client, cid = active_conversation_identity_from_env()
-    if cid and not allow_workspace_toml:
+    if cid:
         cobj = find_conv_state_any_client(cid, preferred_client=pref_client)
         cws = cobj.get("workspace") if cobj else None
         if isinstance(cws, str) and cws.strip() and (Path(cws) / ".memory" / "memory.toml").is_file():
             return Path(cws).expanduser().resolve()
+    env_ws = os.environ.get("MEM_WORKSPACE", "").strip()
+    if env_ws and (Path(env_ws) / ".memory" / "memory.toml").is_file():
+        return Path(env_ws).expanduser().resolve()
+    return None
+
+
+def _workspace_member_stores(root: Path) -> set[Path]:
+    """Return resolved store roots belonging to `root`'s workspace.toml (including `root` itself if a store)."""
+    out: set[Path] = set()
+    root_res = root.resolve()
+    if (root_res / ".memory" / "memory.toml").is_file():
+        out.add(root_res)
+    try:
+        wdata = load_workspace_manifest(root_res)
+    except (MemError, OSError, ValueError, RuntimeError):
+        return out
+    for rel in wdata.get("members") or []:
+        try:
+            m = (root_res / str(rel)).resolve()
+            if (m / ".memory" / "memory.toml").is_file():
+                out.add(m)
+        except (OSError, ValueError, RuntimeError):
+            continue
+    return out
+
+
+def _default_workspace(arg_ws: str | None, *, allow_workspace_toml: bool = False) -> Path:
+    if arg_ws:
+        return Path(arg_ws).expanduser().resolve()
+    cur = Path.cwd().resolve()
+    if allow_workspace_toml:
+        for cand in (cur, *cur.parents):
+            if (cand / "workspace.toml").is_file():
+                return cand
+        env_ws = os.environ.get("MEM_WORKSPACE", "").strip()
+        if env_ws:
+            return Path(env_ws).expanduser().resolve()
+        return cur
+
+    root_store_candidate: Path | None = None
+    for cand in (cur, *cur.parents):
+        if (cand / ".memory" / "memory.toml").is_file():
+            # A concrete member/standalone repo (no workspace.toml) takes immediate cwd precedence.
+            # When cwd sits at (or under a non-store subdir of) a multi-member workspace root that
+            # also hosts a root `.memory/` store, prefer an active session's preserved/env workspace
+            # ONLY when that session store is actually a member of this workspace (prevents both
+            # member-to-root mis-publishing and unrelated cross-workspace hijacking).
+            if not (cand / "workspace.toml").is_file():
+                return cand
+            root_store_candidate = cand
+            break
+
+    session_ws = _active_session_store()
+    if root_store_candidate is not None:
+        if session_ws is not None and session_ws in _workspace_member_stores(root_store_candidate):
+            return session_ws
+        return root_store_candidate
+    if session_ws is not None:
+        return session_ws
     env_ws = os.environ.get("MEM_WORKSPACE", "").strip()
     if env_ws:
         return Path(env_ws).expanduser().resolve()
@@ -384,10 +435,19 @@ def _cmd_workspace_status(args: argparse.Namespace) -> int:
     root = _default_workspace(args.workspace, allow_workspace_toml=True)
     wdata = load_workspace_manifest(root)
     members_report: list[dict[str, Any]] = []
+    seen_roots: set[Path] = set()
+    root_res = root.resolve()
+    if (root_res / ".memory" / "memory.toml").is_file():
+        rep = check_store(root_res, include_local=True, validate_cites=False)
+        members_report.append(rep)
+        seen_roots.add(root_res)
     for rel in wdata["members"]:
         mroot = (root / rel).resolve()
+        if mroot in seen_roots:
+            continue
         rep = check_store(mroot, include_local=True, validate_cites=False)
         members_report.append(rep)
+        seen_roots.add(mroot)
     out = {
         "api_version": API_VERSION,
         "workspace": wdata.get("workspace") or root.name,

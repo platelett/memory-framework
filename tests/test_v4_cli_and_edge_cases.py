@@ -133,7 +133,7 @@ def test_cli_full_lifecycle_zero_write_and_workspace_status(tmp_path: Path) -> N
         assert r_fprep.returncode == 0, r_fprep.stderr
         assert "128 B subbank period" in json.loads(r_fprep.stdout)["instructions"]
 
-        # Workspace explicit members status
+        # Workspace explicit members status (also verifies root leader store coexistence & subdir walk-up)
         atomic_write_text(
             tmp_path / "workspace.toml",
             'schema = 4\nworkspace = "test-ws"\nleader = "workspace-leader"\nmembers = ["repo"]\n',
@@ -141,6 +141,116 @@ def test_cli_full_lifecycle_zero_write_and_workspace_status(tmp_path: Path) -> N
         r_ws = _run_mem("workspace", "status", "--workspace", str(tmp_path), "--json", env_extra=env)
         assert r_ws.returncode == 0, r_ws.stderr
         assert json.loads(r_ws.stdout)["members"][0]["store"] == "demo"
+
+        # Add a root leader store alongside workspace.toml and verify status reports [root, demo]
+        root_mem = tmp_path / ".memory"
+        (root_mem / "entries").mkdir(parents=True)
+        (root_mem / "profiles").mkdir(parents=True)
+        atomic_write_text(
+            root_mem / "memory.toml",
+            format_store_toml(
+                store="ws-leader",
+                imports=[{"store": "demo", "source": "./repo", "scopes": ["**"]}],
+            ),
+        )
+        atomic_write_text(
+            root_mem / "profiles" / "workspace-leader.toml",
+            'schema = 4\nid = "workspace-leader"\ntitle = "Leader"\ndescription = "Root leader"\nscopes = ["**"]\n',
+        )
+        src_dir = str(Path(__file__).resolve().parents[1] / "src")
+        src_env = {k: v for k, v in os.environ.items() if not k.startswith(("MEM_", "MEMORY_"))}
+        src_env.update(env)
+        src_env["PYTHONPATH"] = src_dir
+
+        r_ws_both = subprocess.run(
+            [sys.executable, "-m", "mem.cli.main", "workspace", "status", "--workspace", str(tmp_path), "--json"],
+            env=src_env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert r_ws_both.returncode == 0, r_ws_both.stderr
+        ws_stores = [m["store"] for m in json.loads(r_ws_both.stdout)["members"]]
+        assert ws_stores == ["ws-leader", "demo"]
+
+        # Running `mem workspace status` from inside a member repo walks up to workspace.toml cleanly
+        r_ws_sub = subprocess.run(
+            [sys.executable, "-m", "mem.cli.main", "workspace", "status", "--json"],
+            cwd=str(repo),
+            env=src_env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert r_ws_sub.returncode == 0, r_ws_sub.stderr
+        assert [m["store"] for m in json.loads(r_ws_sub.stdout)["members"]] == ["ws-leader", "demo"]
+
+        # Member session launched from workspace root (cwd=tmp_path, MEM_WORKSPACE=repo):
+        # bare `mem check` must target the member store `demo`, NEVER the root leader store (audit P1-1)!
+        member_env = {**src_env, "MEM_WORKSPACE": str(repo)}
+        r_mem_from_root = subprocess.run(
+            [sys.executable, "-m", "mem.cli.main", "check", "--json"],
+            cwd=str(tmp_path),
+            env=member_env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert r_mem_from_root.returncode == 0, r_mem_from_root.stderr
+        assert json.loads(r_mem_from_root.stdout)["store"] == "demo"
+
+        # Plain shell at workspace root (no MEM_WORKSPACE) still targets root leader store `ws-leader`
+        r_root_plain = subprocess.run(
+            [sys.executable, "-m", "mem.cli.main", "check", "--json"],
+            cwd=str(tmp_path),
+            env=src_env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert r_root_plain.returncode == 0, r_root_plain.stderr
+        assert json.loads(r_root_plain.stdout)["store"] == "ws-leader"
+
+        # Leader session (MEM_WORKSPACE=tmp_path) that cd's into member repo `repo` targets member `demo`
+        leader_env = {**src_env, "MEM_WORKSPACE": str(tmp_path)}
+        r_leader_in_member = subprocess.run(
+            [sys.executable, "-m", "mem.cli.main", "check", "--json"],
+            cwd=str(repo),
+            env=leader_env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert r_leader_in_member.returncode == 0, r_leader_in_member.stderr
+        assert json.loads(r_leader_in_member.stdout)["store"] == "demo"
+
+        # Unrelated MEM_WORKSPACE from another workspace must NOT override cwd's own workspace root store (audit Turn-2 P1-2)
+        other_repo = _setup_cli_store(tmp_path / "other_unrelated_repo")
+        unrelated_env = {**src_env, "MEM_WORKSPACE": str(other_repo)}
+        r_unrelated = subprocess.run(
+            [sys.executable, "-m", "mem.cli.main", "check", "--json"],
+            cwd=str(tmp_path),
+            env=unrelated_env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert r_unrelated.returncode == 0, r_unrelated.stderr
+        assert json.loads(r_unrelated.stdout)["store"] == "ws-leader"
+
+        # `mem workspace status` from an external cwd still honors MEM_WORKSPACE pointing to a manifest root (audit Turn-2 P2-1)
+        ext_cwd = tmp_path.parent / (tmp_path.name + "_ext")
+        ext_cwd.mkdir(exist_ok=True)
+        r_ws_ext = subprocess.run(
+            [sys.executable, "-m", "mem.cli.main", "workspace", "status", "--json"],
+            cwd=str(ext_cwd),
+            env={**src_env, "MEM_WORKSPACE": str(tmp_path)},
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert r_ws_ext.returncode == 0, r_ws_ext.stderr
+        assert [m["store"] for m in json.loads(r_ws_ext.stdout)["members"]] == ["ws-leader", "demo"]
 
         # Hook CLI stdin/stdout protocol (native agy camelCase envelope!)
         r_hk = _run_mem(

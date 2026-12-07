@@ -65,17 +65,18 @@ def test_discover_xdg_config_and_qualified_profiles(tmp_path: Path, monkeypatch:
     state = tmp_path / "state"
     monkeypatch.setenv("MEM_STATE_DIR", str(state))
     monkeypatch.delenv("MEM_DEFAULT_WORKSPACE", raising=False)
-    s1 = _make_store(tmp_path / "repo-a", "store-a", ["alpha"], state_base=state)
-    s2 = _make_store(tmp_path / "repo-b", "store-b", ["beta"], state_base=state)
-    (tmp_path / "workspace.toml").write_text(
+    ws_root = tmp_path / "ws"
+    s1 = _make_store(ws_root / "repo-a", "store-a", ["alpha"], state_base=state)
+    s2 = _make_store(ws_root / "repo-b", "store-b", ["beta"], state_base=state)
+    (ws_root / "workspace.toml").write_text(
         'schema = 4\nworkspace = "multi"\nmembers = ["repo-a", "repo-b"]\n',
         encoding="utf-8",
     )
 
-    # XDG ~/.config/mem/config.toml fallback works outside workspace
+    # XDG ~/.config/mem/config.toml fallback works from a sibling directory truly outside ws_root (audit P2)
     xdg = tmp_path / "xdg"
     (xdg / "mem").mkdir(parents=True)
-    (xdg / "mem" / "config.toml").write_text(f'default_workspace = "{tmp_path}"\n', encoding="utf-8")
+    (xdg / "mem" / "config.toml").write_text(f'default_workspace = "{ws_root}"\n', encoding="utf-8")
     monkeypatch.setenv("XDG_CONFIG_HOME", str(xdg))
     outside = tmp_path / "elsewhere"
     outside.mkdir()
@@ -87,6 +88,118 @@ def test_discover_xdg_config_and_qualified_profiles(tmp_path: Path, monkeypatch:
     assert choice.store == "store-b"
     assert choice.workspace == s2
     assert choice.profile == "all-eager"
+
+
+def test_root_leader_store_coexists_with_workspace_toml_members(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    state = tmp_path / "state"
+    monkeypatch.setenv("MEM_STATE_DIR", str(state))
+    monkeypatch.delenv("MEM_DEFAULT_WORKSPACE", raising=False)
+    s1 = _make_store(tmp_path / "repo-a", "store-a", ["alpha"], state_base=state)
+    s2 = _make_store(tmp_path / "repo-b", "store-b", ["beta"], state_base=state)
+    # Create a root leader store directly at tmp_path/.memory alongside workspace.toml
+    root_store = _make_store(tmp_path, "ws-root", ["workspace-leader"], state_base=state)
+    (tmp_path / "workspace.toml").write_text(
+        'schema = 4\nworkspace = "multi"\nleader = "workspace-leader"\nmembers = ["repo-a", "repo-b"]\n',
+        encoding="utf-8",
+    )
+
+    # Root cwd, explicit --mem-ws, and non-store subdir all discover [root, repo-a, repo-b] (root first!)
+    assert discover_launch_workspaces(cwd=tmp_path) == [root_store.resolve(), s1.resolve(), s2.resolve()]
+    assert discover_launch_workspaces(explicit_workspace=str(tmp_path)) == [
+        root_store.resolve(),
+        s1.resolve(),
+        s2.resolve(),
+    ]
+    other = tmp_path / "scratch-subdir"
+    other.mkdir()
+    assert discover_launch_workspaces(cwd=other) == [root_store.resolve(), s1.resolve(), s2.resolve()]
+    # Inside a member repo, walk-up still stops at that member store only
+    assert discover_launch_workspaces(cwd=s2) == [s2.resolve()]
+
+    # Deduplicates if "." is also explicitly listed in members
+    (tmp_path / "workspace.toml").write_text(
+        'schema = 4\nworkspace = "multi"\nleader = "workspace-leader"\nmembers = [".", "repo-a", "repo-b"]\n',
+        encoding="utf-8",
+    )
+    assert discover_launch_workspaces(cwd=tmp_path) == [root_store.resolve(), s1.resolve(), s2.resolve()]
+
+    # collect_choices lists workspace-leader first and keeps member profiles directly bound to member stores
+    choices = collect_choices([root_store, s1, s2])
+    std = [(c.store, c.profile, c.workspace) for c in choices if not c.built_in]
+    assert std == [
+        ("ws-root", "workspace-leader", root_store),
+        ("store-a", "alpha", s1),
+        ("store-b", "beta", s2),
+    ]
+    assert resolve_explicit_choice("workspace-leader", [root_store, s1, s2]).workspace == root_store
+    assert resolve_explicit_choice("beta", [root_store, s1, s2]).workspace == s2
+    assert resolve_explicit_choice("store-b:beta", [root_store, s1, s2]).workspace == s2
+
+    # Corrupt workspace.toml (both invalid TOML and malformed NUL member path) falls back to healthy root store
+    (tmp_path / "workspace.toml").write_text("schema = 999\nnot valid", encoding="utf-8")
+    assert discover_launch_workspaces(cwd=tmp_path) == [root_store.resolve()]
+    assert discover_launch_workspaces(explicit_workspace=str(tmp_path)) == [root_store.resolve()]
+    (tmp_path / "workspace.toml").write_text(
+        'schema = 4\nworkspace = "multi"\nmembers = ["\\u0000"]\n', encoding="utf-8"
+    )
+    assert discover_launch_workspaces(cwd=tmp_path) == [root_store.resolve()]
+    # Cyclic symlink member also falls back cleanly to healthy root store (audit Turn-3 P2)
+    cyc = tmp_path / "cyc_link"
+    cyc.symlink_to(cyc)
+    (tmp_path / "workspace.toml").write_text(
+        'schema = 4\nworkspace = "multi"\nmembers = ["cyc_link"]\n', encoding="utf-8"
+    )
+    assert discover_launch_workspaces(cwd=tmp_path) == [root_store.resolve()]
+
+    # Broken or missing sole member does not block launching healthy root leader store, AND must NEVER redirect
+    # `<member>:<prof>` to an imported profile on the root store (audit Turn-2 & Turn-3 P1)
+    imp_root = tmp_path / "imp-ws"
+    imp_mem = _make_store(imp_root / "m1", "m1", ["dev"], state_base=state)
+    (imp_root / "workspace.toml").write_text(
+        'schema = 4\nworkspace = "imp"\nleader = "workspace-leader"\nmembers = ["m1"]\n',
+        encoding="utf-8",
+    )
+    (imp_root / ".memory" / "entries").mkdir(parents=True)
+    (imp_root / ".memory" / "profiles").mkdir(parents=True)
+    (imp_root / ".memory" / "memory.toml").write_text(
+        'schema = 4\nstore = "ws-imp"\n\n[imports.m1]\nsource = "./m1"\nscopes = ["**"]\n',
+        encoding="utf-8",
+    )
+    (imp_root / ".memory" / "profiles" / "workspace-leader.toml").write_text(
+        'schema = 4\nid = "workspace-leader"\ntitle = "Leader"\ndescription = "Leader"\nscopes = ["**"]\n',
+        encoding="utf-8",
+    )
+    publish_bindings(imp_root, profile="workspace-leader", bind_args=["m1://hw/doc=preload"], state_base=state)
+    # Break m1 (both source config AND its cached published manifest) after imp_root published its own snapshot
+    (imp_mem / ".memory" / "memory.toml").write_text("schema = 999\n", encoding="utf-8")
+    for mf in state.rglob("manifest.json"):
+        if json.loads(mf.read_text(encoding="utf-8")).get("store") == "m1":
+            mf.unlink()
+    assert resolve_explicit_choice("workspace-leader", [imp_root, imp_mem]).workspace == imp_root
+    with pytest.raises(MemError, match="skipped unreadable member"):
+        resolve_explicit_choice("m1:dev", [imp_root, imp_mem])
+    # Also when sole declared member loses its memory.toml completely (discovery returns [imp_root])
+    (imp_mem / ".memory" / "memory.toml").unlink()
+    disc_missing = discover_launch_workspaces(cwd=imp_root)
+    assert disc_missing == [imp_root.resolve()]
+    with pytest.raises(MemError, match="Unknown memory profile"):
+        resolve_explicit_choice("m1:dev", disc_missing)
+    # Explicit root-scoped selector `<root>:<member>:<prof>` still works intentionally
+    root_scoped = resolve_explicit_choice("ws-imp:m1:dev", disc_missing)
+    assert root_scoped.workspace == imp_root.resolve() and root_scoped.profile == "m1:dev"
+
+    broken = tmp_path / "broken-member"
+    (broken / ".memory").mkdir(parents=True)
+    (broken / ".memory" / "memory.toml").write_text("schema = 999\n", encoding="utf-8")
+    assert resolve_explicit_choice("workspace-leader", [root_store, broken]).workspace == root_store
+    assert [c.profile for c in collect_choices([root_store, broken]) if not c.built_in] == ["workspace-leader"]
+
+    # Duplicate store IDs fail closed on qualified selectors instead of silently picking root (audit P2-1)
+    dup = _make_store(tmp_path / "repo-dup", "ws-root", ["workspace-leader"], state_base=state)
+    with pytest.raises(MemError, match="Ambiguous qualified profile"):
+        resolve_explicit_choice("ws-root:workspace-leader", [root_store, dup])
+    with pytest.raises(MemError, match="Ambiguous qualified profile"):
+        resolve_explicit_choice("ws-root:all-eager", [root_store, dup])
 
 
 def test_prefix_parsing_and_utility_detection() -> None:
