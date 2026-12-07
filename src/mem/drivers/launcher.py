@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Any, Iterator, TextIO
 
 from mem.core.errors import FrozenPolicyError, MemError
+from mem.drivers.claude_hooks import prepare_claude_plugin_dir
 from mem.drivers.codex_hooks import (
     CodexHooksDisabledError,
     CodexHooksUnsupportedError,
@@ -84,6 +85,7 @@ STALE_SESSION_ENV_KEYS = (
     "MEM_WORKSPACE",
     "MEM_AGY_HOOKS",
     "MEM_CODEX_HOOKS",
+    "MEM_CLAUDE_HOOKS",
     "MEM_CONVERSATION_ID",
     "MEM_LAUNCH_NONCE",
     "MEM_EXPLICIT_PROFILE",
@@ -91,6 +93,7 @@ STALE_SESSION_ENV_KEYS = (
     "ANTIGRAVITY_CONVERSATION_ID",
     "CODEX_SESSION_ID",
     "CODEX_THREAD_ID",
+    "CLAUDE_CODE_SESSION_ID",
     "MEMORY_AGY_HOOKS",
     "MEMORY_FRAMEWORK_ROOT",
     "MEMORY_WORKSPACE",
@@ -1583,11 +1586,24 @@ def run_client_launcher(client: str, argv: list[str] | None = None) -> int:
         os.execvpe(client_bin, [client_bin, "--profile", codex_profile, *fwd_remaining], env)
 
     if client == "claude":
+        use_hooks = env.get("MEM_CLAUDE_NO_HOOKS") != "1"
         sys.stderr.write(
             f"[mem v4] {client} | store={payload['store']} profile={chosen.profile} mode={eff_mode} "
+            f"{'hooks=on' if use_hooks else 'hooks=fallback'} "
             f"(pin={counts.get('pin', 0)} preload={counts.get('preload', 0)} on-demand={counts.get('on_demand', 0)})\n"
         )
         sys.stderr.flush()
+        if use_hooks:
+            # Same engine as magy/mcodex: per-turn Full/Delta/compaction recovery through a session-only plugin,
+            # so `--resume`/`--continue` keep (or explicitly switch) the conversation's profile.
+            _ensure_mem_on_path(env)
+            plugin_dir = prepare_claude_plugin_dir()
+            env["MEM_CLAUDE_HOOKS"] = "1"
+            env["MEM_OWNER_PID"] = str(os.getpid())
+            env["MEM_LAUNCH_NONCE"] = uuid.uuid4().hex
+            if explicit_profile is not None:
+                env["MEM_EXPLICIT_PROFILE"] = "1"
+            os.execvpe(client_bin, [client_bin, "--plugin-dir", str(plugin_dir), *remaining], env)
         if _claude_is_resuming(remaining):
             raise MemError(
                 "Claude CLI reuses the original session's prompt snapshot on `--continue`/`--resume` "

@@ -471,6 +471,8 @@ def test_install_codex_hooks_hardening_rollback_respect_disabled_and_multiline_t
     ups_key = f"{hpath}:user_prompt_submit:1:0"
     ss_key = f"{hpath}:session_start:0:0"
     pc_key = f"{hpath}:post_compact:0:0"
+    ptu_key = f"{hpath}:pre_tool_use:0:0"
+    sas_key = f"{hpath}:subagent_start:0:0"
 
     # Existing user wrapper mentioning `mem hook codex UserPromptSubmit` MUST NOT be overwritten (P1-5)!
     user_wrapper_cmd = "/usr/local/bin/my-wrapper --note 'mem hook codex UserPromptSubmit'"
@@ -499,6 +501,8 @@ def test_install_codex_hooks_hardening_rollback_respect_disabled_and_multiline_t
             ("userPromptSubmit", ups_key, cmds["UserPromptSubmit"], None, 0, "sha256:ups-new"),
             ("sessionStart", ss_key, cmds["SessionStart"], "compact", 0, "sha256:ss-new"),
             ("postCompact", pc_key, cmds["PostCompact"], None, None, "sha256:pc-new"),
+            ("preToolUse", ptu_key, cmds["PreToolUse"], ".*spawn_agent", None, "sha256:ptu-new"),
+            ("subagentStart", sas_key, cmds["SubagentStart"], None, 0, "sha256:sas-new"),
         ):
             st = hs.get(key) if isinstance(hs, dict) else None
             enabled = bool(st.get("enabled")) if isinstance(st, dict) and "enabled" in st else True
@@ -538,6 +542,9 @@ def test_install_codex_hooks_hardening_rollback_respect_disabled_and_multiline_t
     assert cfg["hooks"]["state"][ups_key] == {"enabled": True, "trusted_hash": "sha256:ups-new"}
     assert cfg["hooks"]["state"][ss_key] == {"enabled": True, "trusted_hash": "sha256:ss-new"}
     assert cfg["hooks"]["state"][pc_key] == {"enabled": True, "trusted_hash": "sha256:pc-new"}
+    assert cfg["hooks"]["state"][ptu_key] == {"enabled": True, "trusted_hash": "sha256:ptu-new"}
+    assert cfg["hooks"]["state"][sas_key] == {"enabled": True, "trusted_hash": "sha256:sas-new"}
+    assert hj["hooks"]["PreToolUse"] == [{"matcher": ".*spawn_agent", "hooks": [{"type": "command", "command": cmds["PreToolUse"]}]}]
 
     # Warm check hits trust cache with ZERO RPC calls; frozen check (`use_cache=False`) runs RPC!
     calls_before = rpc_calls

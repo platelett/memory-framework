@@ -1,4 +1,4 @@
-"""Native Codex (`codex 0.172+`) hook driver (`UserPromptSubmit`, `SessionStart`, `PostCompact`) and installer."""
+"""Native Codex (`codex 0.172+`) hook driver (`UserPromptSubmit`, `SessionStart`, `PostCompact`, `PreToolUse`, `SubagentStart`) and installer."""
 
 from __future__ import annotations
 
@@ -19,12 +19,20 @@ from typing import Any
 from mem.core.errors import FrozenPolicyError, MemError
 from mem.store.io import atomic_write_json, atomic_write_text
 from mem.store.loader import active_frozen_manifest
-from mem.store.runtime import codex_home_lock, state_lock, state_root
+from mem.store.runtime import codex_home_lock, load_conv_state, save_conv_state, state_lock, state_root
 
 from .session_engine import (
     MEM_HEADER_RE,
     evaluate_prompt_injection,
     mark_compacted_pending,
+)
+from .subagents import (
+    RESERVED_CHOICES,
+    available_profiles,
+    bind_child,
+    load_parent_state,
+    own_profile,
+    resolve_choice,
 )
 
 
@@ -55,11 +63,28 @@ CODEX_HOOK_SPECS: tuple[CodexHookSpec, ...] = (
         matcher=None,
         additional_context_limit=None,
     ),
+    CodexHookSpec(
+        event_key="PreToolUse",
+        rpc_event_name="preToolUse",
+        matcher=".*spawn_agent",
+        additional_context_limit=None,
+    ),
+    CodexHookSpec(
+        event_key="SubagentStart",
+        rpc_event_name="subagentStart",
+        matcher=None,
+        additional_context_limit=0,
+    ),
 )
 
 _PINNED_CMD_RE = re.compile(
-    r"""^/bin/sh -c 'if \[ "\$\{MEM_CODEX_HOOKS:-\}" = "1" \]; then exec "[^']+" hook codex (UserPromptSubmit|SessionStart|PostCompact); else PATH=/usr/bin:/bin cat >/dev/null; printf "%s\\n" "\{\}"; fi'$"""
+    r"""^/bin/sh -c 'if \[ "\$\{MEM_CODEX_HOOKS:-\}" = "1" \]; then exec "[^']+" hook codex (UserPromptSubmit|SessionStart|PostCompact|PreToolUse|SubagentStart); else PATH=/usr/bin:/bin cat >/dev/null; printf "%s\\n" "\{\}"; fi'$"""
 )
+
+# `spawn_agent`'s `message` reaches hooks encrypted, so the parent names the child's memory in `task_name`.
+TASK_PROFILE_MARK = "__mem_"
+_TASK_SUFFIX_RE = re.compile(r"^[a-z0-9_]+$")
+CODEX_PENDING_TTL_SECONDS = 600.0
 
 
 class CodexHooksUnsupportedError(MemError):
@@ -260,12 +285,6 @@ def handle_codex_hook(
             "Conflicting hook env: MEM_CODEX_HOOKS=1 cannot run alongside MEM_AGY_HOOKS=1 / MEMORY_AGY_HOOKS=1"
         )
 
-    # P1-8: Native Codex subagents pass a non-empty `agent_id` alongside the parent's `session_id`.
-    # Keep subagent hooks inert so child threads never corrupt parent injection chains, pins, or compaction state!
-    agent_id = str(payload.get("agent_id") or "").strip()
-    if agent_id:
-        return {}
-
     session_id = str(
         payload.get("session_id")
         or payload.get("thread_id")
@@ -273,6 +292,24 @@ def handle_codex_hook(
         or e.get("CODEX_THREAD_ID")
         or "default"
     )
+    root_session_id = session_id
+
+    # P1-8: Native Codex subagents pass a non-empty `agent_id` (their own thread ID) alongside the root `session_id`.
+    # A child is keyed by its own thread ID, so it never touches the parent's injection chain, pins or compaction
+    # state; it stays inert unless its parent chose a profile for it (bound at `SubagentStart`).
+    agent_id = str(payload.get("agent_id") or "").strip()
+    if event == "PreToolUse":
+        return _handle_spawn(payload, spawner=agent_id or session_id, is_root=not agent_id, env=e,
+                             state_base=state_base, frozen_override=frozen_override)
+    if event == "SubagentStart":
+        return _handle_subagent_start(payload, agent_id=agent_id, root_session_id=session_id, env=e,
+                                      state_base=state_base, frozen_override=frozen_override)
+    if agent_id:
+        child_state = load_conv_state("codex", agent_id, state_base)
+        if not child_state.get("profile") or child_state.get("profile") == "none":
+            return {}
+        payload = _child_view(payload, agent_id)
+        session_id = agent_id
 
     if event == "PostCompact":
         _, _, seen_injs, checkpoints, _ = _read_codex_transcript_state(payload)
@@ -303,7 +340,7 @@ def handle_codex_hook(
         injected = evaluate_prompt_injection(
             client="codex",
             conv_id=session_id,
-            root_conv_id=session_id,
+            root_conv_id=root_session_id,
             seen_prof=seen_prof,
             seen_inj=seen_inj,
             seen_injs=seen_injs,
@@ -336,7 +373,7 @@ def handle_codex_hook(
         injected = evaluate_prompt_injection(
             client="codex",
             conv_id=session_id,
-            root_conv_id=session_id,
+            root_conv_id=root_session_id,
             seen_prof=seen_prof,
             seen_inj=seen_inj,
             seen_injs=seen_injs,
@@ -356,6 +393,199 @@ def handle_codex_hook(
         }
 
     return {}
+
+
+def task_suffix(profile: str) -> str:
+    """How a profile ID is written at the end of a `spawn_agent` `task_name` (`all-lazy` -> `all_lazy`)."""
+    return re.sub(r"[^a-z0-9]", "_", profile)
+
+
+def _task_choice(task_name: str, known: list[str]) -> tuple[str | None, str | None]:
+    """Read the profile named by a `task_name` ending in `__mem_<profile>`: `(choice, None)`, `(None, reason)`,
+    or `(None, None)` when no choice was made."""
+    head, sep, suffix = task_name.rpartition(TASK_PROFILE_MARK)
+    if not sep or not head or not _TASK_SUFFIX_RE.match(suffix):
+        return None, None
+    candidates = [*RESERVED_CHOICES, *[k for k in known if k not in RESERVED_CHOICES]]
+    if suffix in candidates:
+        return suffix, None
+    matches = sorted({p for p in candidates if task_suffix(p) == suffix})
+    if len(matches) == 1:
+        return matches[0], None
+    if len(matches) > 1:
+        return None, f"`{TASK_PROFILE_MARK}{suffix}` matches several profiles ({', '.join(matches)}); rename one of them."
+    if not known:
+        return suffix, None
+    return None, f"Unknown profile `{suffix}`."
+
+
+def _spawn_deny(reason: str, known: list[str]) -> dict[str, Any]:
+    options = ", ".join(
+        f"`{TASK_PROFILE_MARK}{task_suffix(p)}`" + (f" (`{p}`)" if task_suffix(p) != p else "")
+        for p in (*RESERVED_CHOICES, *[k for k in known if k not in RESERVED_CHOICES])
+    )
+    text = (
+        f"Memory Framework v4: {reason} Name the memory this subagent gets by ending `task_name` with one of: "
+        f"{options}; e.g. `review_api{TASK_PROFILE_MARK}inherit`. With the default fork_turns=\"all\" the child "
+        "also sees your conversation, including your own memory; pass fork_turns=\"none\" for a child that "
+        "sees only the chosen profile."
+    )
+    return {
+        "hookSpecificOutput": {
+            "hookEventName": "PreToolUse",
+            "permissionDecision": "deny",
+            "permissionDecisionReason": text,
+        }
+    }
+
+
+def _frozen_for(env: dict[str, str], frozen_override: Any | None) -> Any | None:
+    if frozen_override is not None:
+        return frozen_override
+    return active_frozen_manifest(
+        env.get("MEM_FROZEN_MANIFEST") or None,
+        expected_outer_sha256=env.get("MEM_FROZEN_SHA256") or None,
+    )
+
+
+def _handle_spawn(
+    payload: dict[str, Any],
+    *,
+    spawner: str,
+    is_root: bool,
+    env: dict[str, str],
+    state_base: Path | None,
+    frozen_override: Any | None,
+) -> dict[str, Any]:
+    """`PreToolUse` on `spawn_agent`: require and record the parent's memory choice for the new child."""
+    if not str(payload.get("tool_name") or "").endswith("spawn_agent"):
+        return {}
+    tool_input = payload.get("tool_input") if isinstance(payload.get("tool_input"), dict) else {}
+    task_name = str(tool_input.get("task_name") or "").strip()
+    fz = _frozen_for(env, frozen_override)
+    workspace = (env.get("MEM_WORKSPACE") or "").strip() or None
+    default_profile = (env.get("MEM_PROFILE") or "").strip() or (fz.profile if fz else "all-lazy")
+    spawner_state = load_conv_state("codex", spawner, state_base)
+    known = available_profiles(spawner_state, workspace=workspace, frozen=fz, state_base=state_base)
+    chosen, reason = _task_choice(task_name, known)
+    if chosen is None:
+        return _spawn_deny(reason or f"`task_name` `{task_name}` names no memory profile.", known)
+    profile, reason = resolve_choice(
+        chosen,
+        own=own_profile(spawner_state, is_root=is_root, default_profile=default_profile),
+        known=known,
+        frozen=fz,
+    )
+    if profile is None:
+        return _spawn_deny(str(reason), known)
+    now = time.time()
+    with state_lock(f"codex_conv:{spawner}", base=state_base):
+        st = load_conv_state("codex", spawner, state_base)
+        pending = st.get("pending_spawns") if isinstance(st.get("pending_spawns"), dict) else {}
+        pending = {
+            k: v for k, v in pending.items()
+            if isinstance(v, dict) and now - float(v.get("ts") or 0) <= CODEX_PENDING_TTL_SECONDS
+        }
+        pending.pop(task_name, None)
+        pending[task_name] = {
+            "profile": profile,
+            "workspace": str(st.get("workspace") or workspace or "") or None,
+            "ts": now,
+        }
+        st["pending_spawns"] = dict(list(pending.items())[-32:])
+        save_conv_state("codex", spawner, st, state_base)
+    return {}
+
+
+def _thread_meta(transcript_path: Any, thread_id: str) -> dict[str, Any]:
+    """Return the `session_meta` payload of `thread_id` from the head of its rollout file (`{}` if absent)."""
+    if not (isinstance(transcript_path, str) and transcript_path.strip()):
+        return {}
+    try:
+        with open(transcript_path, "r", encoding="utf-8", errors="ignore") as fh:
+            for _, line in zip(range(16), fh):
+                try:
+                    obj = json.loads(line)
+                except Exception:
+                    continue
+                if not isinstance(obj, dict) or obj.get("type") != "session_meta":
+                    break
+                pl = obj.get("payload")
+                if isinstance(pl, dict) and pl.get("id") == thread_id:
+                    return pl
+    except OSError:
+        pass
+    return {}
+
+
+def _child_view(payload: dict[str, Any], agent_id: str) -> dict[str, Any]:
+    """Point a child's hook payload at the child's own rollout (never the parent's)."""
+    for key in ("transcript_path", "agent_transcript_path"):
+        if _thread_meta(payload.get(key), agent_id):
+            return {**payload, "transcript_path": payload[key]}
+    return {k: v for k, v in payload.items() if k not in ("transcript_path", "transcriptPath")}
+
+
+def _handle_subagent_start(
+    payload: dict[str, Any],
+    *,
+    agent_id: str,
+    root_session_id: str,
+    env: dict[str, str],
+    state_base: Path | None,
+    frozen_override: Any | None,
+) -> dict[str, Any]:
+    """`SubagentStart`: bind the child to the profile its parent chose and inject it."""
+    if not agent_id:
+        return {}
+    view = _child_view(payload, agent_id)
+    meta = _thread_meta(view.get("transcript_path"), agent_id)
+    spawn = ((meta.get("source") or {}).get("subagent") or {}).get("thread_spawn") if isinstance(meta.get("source"), dict) else None
+    spawn = spawn if isinstance(spawn, dict) else {}
+    parent = str(meta.get("parent_thread_id") or spawn.get("parent_thread_id") or "").strip()
+    agent_path = str(meta.get("agent_path") or spawn.get("agent_path") or "").strip()
+    task_name = agent_path.rstrip("/").rsplit("/", 1)[-1]
+    if not parent or not task_name:
+        return {}
+    now = time.time()
+    with state_lock(f"codex_conv:{parent}", base=state_base):
+        pst = load_conv_state("codex", parent, state_base)
+        pending = pst.get("pending_spawns")
+        choice = pending.pop(task_name, None) if isinstance(pending, dict) else None
+        if choice is not None:
+            save_conv_state("codex", parent, pst, state_base)
+    if not isinstance(choice, dict) or now - float(choice.get("ts") or 0) > CODEX_PENDING_TTL_SECONDS:
+        return {}
+    fz = _frozen_for(env, frozen_override)
+    seen_prof, seen_inj, seen_injs, checkpoints, has_prior_turns = _read_codex_transcript_state(view)
+    bind_child(
+        "codex",
+        agent_id,
+        profile=str(choice["profile"]),
+        workspace=choice.get("workspace"),
+        parent_conv=parent,
+        parent_state=load_parent_state("codex", parent, state_base),
+        child_seen_injs=seen_injs,
+        child_checkpoints=checkpoints,
+        frozen=fz,
+        state_base=state_base,
+    )
+    injected = evaluate_prompt_injection(
+        client="codex",
+        conv_id=agent_id,
+        root_conv_id=root_session_id,
+        seen_prof=seen_prof,
+        seen_inj=seen_inj,
+        seen_injs=seen_injs,
+        checkpoints=checkpoints,
+        env=env,
+        frozen=fz,
+        state_base=state_base,
+        has_prior_turns=has_prior_turns,
+    )
+    if not injected:
+        return {}
+    return {"hookSpecificOutput": {"hookEventName": "SubagentStart", "additionalContext": injected}}
 
 
 def _file_sha256(path: Path) -> str | None:

@@ -426,3 +426,30 @@ def test_delta_audit_p1_p2_regressions(tmp_path: Path, monkeypatch: pytest.Monke
         )
         == {}
     )
+
+
+def test_frozen_subagent_chosen_by_parent_gets_frozen_memory(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    state = tmp_path / "state"
+    monkeypatch.setenv("MEM_STATE_DIR", str(state))
+    repo = _setup_store(tmp_path / "repo", "demo", state)
+    bundle = tmp_path / "frozen"
+    r_frz = subprocess.run(
+        [sys.executable, "-m", "mem.cli.main", "freeze", "--workspace", str(repo), "--profile", "op-dev", "--output-dir", str(bundle)],
+        env=dict(os.environ, MEM_STATE_DIR=str(state), PYTHONPATH=str(Path(__file__).resolve().parents[1] / "src")),
+        capture_output=True, text=True, check=True,
+    )
+    fm_path = json.loads(r_frz.stdout)["frozen_manifest"]
+    frozen = active_frozen_manifest(fm_path)
+    env = {"MEM_AGY_HOOKS": "1", "MEM_FROZEN_MANIFEST": fm_path, "MEM_PROFILE": "op-dev", "MEM_MODE": "readonly"}
+    parent = "conv-frz-parent"
+    child = "0f0f0f0f-1111-2222-3333-444444444444"
+    handle_agy_hook("PreInvocation", {"conversationId": parent, "transcript_text": ""}, env=env, state_base=state, frozen_override=frozen)
+    call = {"name": "invoke_subagent", "id": "call-1", "args": {"Prompt": "Memory-Profile: inherit\nCheck the build"}}
+    assert handle_agy_hook("PreToolUse", {"conversationId": parent, "toolCall": call}, env=env, state_base=state, frozen_override=frozen) == {"decision": "allow"}
+    handle_agy_hook("PostToolUse", {"conversationId": parent, "toolCall": call, "result": f"Started subagent {child}"},
+                    env=env, state_base=state, frozen_override=frozen)
+
+    # The child's first invocation is a fresh frozen conversation, not a "live or mismatched" resume.
+    r = handle_agy_hook("PreInvocation", {"conversationId": child, "rootConversationId": parent, "transcript_text": ""},
+                        env=env, state_base=state, frozen_override=frozen)
+    assert "BASE_STATIC_SENTINEL" in r["injectSteps"][0]["systemMessage"]["systemMessage"]

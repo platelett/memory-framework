@@ -1,4 +1,4 @@
-"""Shared stateful prompt-hook engine used by both `magy` (`agy`) and `mcodex` (`codex`).
+"""Shared stateful prompt-hook engine used by `magy` (`agy`), `mcodex` (`codex`) and `mclaude` (`claude`).
 
 Implements unified v4 semantics across clients:
 - Live `mainline` & `readonly`: Full injection on turn 1 / compaction / explicit switch; compact Delta on

@@ -18,6 +18,7 @@ from mem.store.runtime import (
 )
 
 from .session_engine import MEM_HEADER_RE, evaluate_prompt_injection
+from .subagents import bind_child
 
 _MEM_HEADER_RE = MEM_HEADER_RE
 _SUBAGENT_PROFILE_RE = re.compile(r"^Memory-Profile:\s*([a-z0-9][a-z0-9_:-]*)\s*$")
@@ -247,12 +248,19 @@ def handle_agy_hook(
                 if len(children) == len(assigned_list):
                     parent_ws = cstate.get("workspace") or workspace
                     for child_id, prof_choice in zip(children, assigned_list):
-                        with state_lock(f"agy_conv:{child_id}", base=state_base):
-                            ch = _load_conv_state(child_id, state_base)
-                            ch["profile"] = prof_choice
-                            if parent_ws and frozen is None:
-                                ch["workspace"] = parent_ws
-                            _save_conv_state(child_id, ch, state_base)
+                        # Shared with mcodex/mclaude; also records the frozen binding a frozen child needs.
+                        bind_child(
+                            "agy",
+                            child_id,
+                            profile=prof_choice,
+                            workspace=parent_ws,
+                            parent_conv=conv_id,
+                            parent_state=None,
+                            child_seen_injs=set(),
+                            child_checkpoints=0,
+                            frozen=frozen,
+                            state_base=state_base,
+                        )
             return {}
 
         # P1-4: Never trust command stdout markers for receipt recording — `mem get` records receipts directly

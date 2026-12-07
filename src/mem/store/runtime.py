@@ -84,7 +84,9 @@ def active_conversation_identity_from_env(env: dict[str, str] | None = None) -> 
     client = (src.get("MEM_CLIENT") or "").strip().lower()
     explicit = (src.get("MEM_CONVERSATION_ID") or "").strip()
     if explicit:
-        return (client if client in ("agy", "codex") else None), explicit
+        return (client if client in ("agy", "codex", "claude") else None), explicit
+    if client == "claude":
+        return "claude", (src.get("CLAUDE_CODE_SESSION_ID") or "").strip()
     if client == "codex":
         for key in ("CODEX_SESSION_ID", "CODEX_THREAD_ID"):
             val = (src.get(key) or "").strip()
@@ -101,6 +103,9 @@ def active_conversation_identity_from_env(env: dict[str, str] | None = None) -> 
     val = (src.get("ANTIGRAVITY_CONVERSATION_ID") or "").strip()
     if val:
         return "agy", val
+    val = (src.get("CLAUDE_CODE_SESSION_ID") or "").strip()
+    if val:
+        return "claude", val
     return None, ""
 
 
@@ -120,7 +125,9 @@ def find_conv_state_any_client(
     cid = (conversation_id or "").strip()
     if not cid:
         return None
-    order = ("codex", "agy") if preferred_client == "codex" else ("agy", "codex")
+    order = ("agy", "codex", "claude")
+    if preferred_client in order:
+        order = (preferred_client, *[c for c in order if c != preferred_client])
     for client in order:
         st = load_conv_state(client, cid, base=base)
         if st:
