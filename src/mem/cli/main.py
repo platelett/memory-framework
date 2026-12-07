@@ -682,7 +682,6 @@ def build_parser() -> argparse.ArgumentParser:
             "PreInvocation",
             "PreToolUse",
             "PostToolUse",
-            "PostToolUseFailure",
             "UserPromptSubmit",
             "SessionStart",
             "PostCompact",

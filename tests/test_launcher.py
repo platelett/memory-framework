@@ -10,7 +10,6 @@ import subprocess
 import sys
 import threading
 import time
-import tomllib
 from pathlib import Path
 
 import pytest
@@ -24,8 +23,6 @@ from mem.drivers.launcher import (
     _find_default_index,
     _is_passthrough_utility,
     _parse_launcher_args,
-    _prepare_claude_prompt_file,
-    _prepare_codex_profile_file,
     _save_last_choice,
     collect_choices,
     discover_launch_workspaces,
@@ -224,7 +221,7 @@ def test_prefix_parsing_and_utility_detection() -> None:
     assert _is_passthrough_utility("codex", ["-m", "gpt-6.2-astra", "exec", "hello"]) is False
 
 
-def test_clean_child_env_and_file_backed_codex_claude_injections(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_clean_child_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     state = tmp_path / "state"
     monkeypatch.setenv("MEM_STATE_DIR", str(state))
     parent_env = {
@@ -244,22 +241,6 @@ def test_clean_child_env_and_file_backed_codex_claude_injections(tmp_path: Path,
     assert "MEMORY_AGY_HOOKS" not in cleaned
     assert cleaned["MEM_FROZEN_MANIFEST"] == "/frozen/m.json"
 
-    # Codex file-backed developer_instructions composes existing config.toml
-    codex_home = tmp_path / "codex_home"
-    codex_home.mkdir()
-    (codex_home / "config.toml").write_text('developer_instructions = "EXISTING_USER_RULE"\n', encoding="utf-8")
-    prof_name = _prepare_codex_profile_file("WORKSPACE_MEMORY_BODY", {"CODEX_HOME": str(codex_home)})
-    reg = codex_home / f"{prof_name}.config.toml"
-    assert reg.is_symlink()
-    parsed = tomllib.loads(reg.read_text(encoding="utf-8"))
-    assert "EXISTING_USER_RULE" in parsed["developer_instructions"]
-    assert "WORKSPACE_MEMORY_BODY" in parsed["developer_instructions"]
-    assert (reg.resolve().stat().st_mode & 0o777) == 0o600
-
-    # Claude prompt file is private 0600 (eliminates E2BIG)
-    pfile = _prepare_claude_prompt_file("LARGE_PROMPT_" + "x" * 200000)
-    assert pfile.is_file()
-    assert (pfile.stat().st_mode & 0o777) == 0o600
 
 
 def test_frozen_launcher_blocks_live_discovery_and_raw(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -416,8 +397,6 @@ def test_raw_pty_arrows_utf8_ctrl_left_mode_toggle_and_jump(tmp_path: Path) -> N
 def test_round2_audit_regressions(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     from mem.drivers.launcher import (
         _claude_is_resuming,
-        _extract_codex_native_profile,
-        _reclaim_stale_files,
         _render_menu_lines,
     )
 
@@ -437,54 +416,6 @@ def test_round2_audit_regressions(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
     assert _claude_is_resuming(["-c"]) is True
     assert _claude_is_resuming(["--resume", "abc"]) is True
     assert _claude_is_resuming(["-p", "hi"]) is False
-
-    # 3. Safe reclamation NEVER deletes user-owned files or live PID artifacts in CODEX_HOME
-    codex_home = tmp_path / "codex_home"
-    codex_home.mkdir()
-    profiles_dir = state / "codex_profiles"
-    profiles_dir.mkdir(parents=True)
-    user_file = codex_home / "mem-personal.config.toml"
-    user_file.write_text('model = "o3"\n', encoding="utf-8")
-    os.utime(user_file, (0, 0))  # very old user file!
-    live_target = profiles_dir / f"mem-{os.getpid()}-abcdef01.config.toml"
-    live_target.write_text('developer_instructions = "live"\n', encoding="utf-8")
-    os.utime(live_target, (0, 0))
-    live_link = codex_home / live_target.name
-    live_link.symlink_to(live_target)
-    dead_target = profiles_dir / "mem-9999999-deadbeef.config.toml"
-    dead_target.write_text('developer_instructions = "dead"\n', encoding="utf-8")
-    dead_link = codex_home / dead_target.name
-    dead_link.symlink_to(dead_target)
-
-    _reclaim_stale_files(profiles_dir, suffix=".config.toml")
-    _reclaim_stale_files(codex_home, suffix=".config.toml", require_symlink_into=profiles_dir)
-    assert user_file.is_file()
-    assert live_target.is_file() and live_link.is_symlink()
-    assert not dead_target.exists() and not dead_link.exists()
-
-    # 4. Native Codex --profile composes cleanly without duplicate --profile collision
-    # Including scalar key AFTER subtable (approval_policy must stay top-level, NEVER inside [features]!)
-    (codex_home / "config.toml").write_text(
-        '[profiles.personal]\nfeatures.web_search = true\napproval_policy = "never"\nmodel = "gpt-6.2-astra"\n'
-        'developer_instructions = "PERSONAL_RULE"\n\n[profiles.personal.mcp_servers."工具"]\ncommand = "echo"\n',
-        encoding="utf-8",
-    )
-    native_p, fwd = _extract_codex_native_profile(["--profile", "personal", "exec", "hi"])
-    assert native_p == "personal"
-    assert fwd == ["exec", "hi"]
-    composed_name = _prepare_codex_profile_file("MEM_V4_RULE", {"CODEX_HOME": str(codex_home)}, native_profile=native_p)
-    parsed = tomllib.loads((codex_home / f"{composed_name}.config.toml").read_text(encoding="utf-8"))
-    assert parsed["model"] == "gpt-6.2-astra"
-    assert parsed["approval_policy"] == "never"
-    assert parsed["features"]["web_search"] is True
-    assert parsed["mcp_servers"]["工具"]["command"] == "echo"
-    assert "approval_policy" not in parsed["features"]
-    assert "PERSONAL_RULE" in parsed["developer_instructions"]
-    assert "MEM_V4_RULE" in parsed["developer_instructions"]
-
-    # Missing requested native Codex profile MUST fail closed!
-    with pytest.raises(MemError, match="not found"):
-        _prepare_codex_profile_file("MEM_V4_RULE", {"CODEX_HOME": str(codex_home)}, native_profile="nonexistent")
 
     # 5. Tiny 20x4 terminal NEVER emits more than max_rows - 1 lines AND every line width <= cols - 1!
     import re

@@ -1,8 +1,13 @@
 """Parent-selected subagent memory shared by the Claude Code and Codex hook drivers.
 
-The parent agent names a profile for every subagent it starts (`inherit`, `none`, or a store profile); the hook
-that sees the spawn records the choice, and the hook that sees the child start binds the child conversation to it
-and injects that profile through the shared session engine. Children are never given memory by default.
+Each memory choice is registered with the client as a subagent type for the session only (`mem-inherit`,
+`mem-none`, `mem-<profile>`): Claude Code `--agents` / Codex `-c agents.<role>`. The client lists the types with their
+descriptions in its spawn tool, validates the choice, and names it in plain text to `PreToolUse` and to
+`SubagentStart` (which binds the child conversation to that profile and injects it through the shared session engine).
+
+A `mem-*` type has the same tools and model as the client's generic subagent type, so `PreToolUse` denies a spawn
+that names no type or a generic one (the parent must choose the memory). Specialized types (Claude Code `Explore`,
+`Plan`, a user's own agents or roles) stay available and start without workspace memory.
 """
 
 from __future__ import annotations
@@ -14,8 +19,9 @@ from typing import Any
 from mem.store.publish import load_published_manifest
 from mem.store.runtime import load_conv_state, save_conv_state, state_lock
 
-PROFILE_HEADER_RE = re.compile(r"^Memory-Profile:\s*([a-z0-9][a-z0-9_:-]*)\s*$")
 RESERVED_CHOICES = ("inherit", "none")
+MEMORY_ROLE_PREFIX = "mem-"
+_PROFILE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_:-]*$")
 
 # Keys copied from a parent's state into a forked child whose history already carries the parent's injections.
 _SEED_KEYS = (
@@ -33,12 +39,45 @@ _SEED_KEYS = (
 )
 
 
-def profile_from_prompt(prompt: str) -> str | None:
-    """Return the profile named on the first line of a subagent prompt (`Memory-Profile: <profile>`)."""
-    lines = prompt.splitlines()
-    first = lines[0].strip() if lines else ""
-    m = PROFILE_HEADER_RE.match(first)
-    return m.group(1) if m else None
+def memory_role(profile: str) -> str:
+    return f"{MEMORY_ROLE_PREFIX}{profile}"
+
+
+def choice_from_role(role: str) -> str | None:
+    """The memory choice named by a subagent type (`mem-<choice>`), or None for any other type."""
+    if role.startswith(MEMORY_ROLE_PREFIX) and _PROFILE_ID_RE.match(role[len(MEMORY_ROLE_PREFIX):]):
+        return role[len(MEMORY_ROLE_PREFIX):]
+    return None
+
+
+def memory_role_catalog(summaries: list[tuple[str, str]]) -> list[tuple[str, str]]:
+    """`(type name, description)` for every memory choice offered as a subagent type."""
+    entries: list[tuple[str, str]] = [("inherit", "the same memory profile as the agent that starts it")]
+    if not any(pid == "none" for pid, _ in summaries):
+        entries.append(("none", "no workspace memory"))
+    entries.extend((pid, f"memory profile `{pid}` ({title})") for pid, title in summaries)
+    return [
+        (
+            memory_role(pid),
+            f"General-purpose subagent (all your tools, your model) with {what}. For a general subagent pick the "
+            f"`{MEMORY_ROLE_PREFIX}*` type whose memory fits the task; specialized types start without workspace memory.",
+        )
+        for pid, what in entries
+        if _PROFILE_ID_RE.match(pid)
+    ]
+
+
+def generic_spawn_problem(type_name: str, generic: tuple[str, ...], *, field: str) -> str | None:
+    """Why a spawn of `type_name` must choose a memory type instead (None for `mem-*` and specialized types)."""
+    if not type_name:
+        return f"No `{field}` was given, so no memory was chosen."
+    if type_name in generic:
+        return f"`{type_name}` is a generic subagent; the `{MEMORY_ROLE_PREFIX}*` types are the same subagent with chosen memory."
+    return None
+
+
+def memory_roles_text(known: list[str]) -> str:
+    return ", ".join(f"`{memory_role(p)}`" for p in (*RESERVED_CHOICES, *[k for k in known if k not in RESERVED_CHOICES]))
 
 
 def own_profile(cstate: dict[str, Any], *, is_root: bool, default_profile: str) -> str:
@@ -83,12 +122,8 @@ def resolve_choice(
     if frozen is not None and profile not in frozen.allowed_profiles:
         return None, f"Profile `{profile}` is forbidden by the frozen manifest."
     if profile != "none" and known and profile not in known:
-        return None, f"Unknown profile `{profile}`. Choose one of: {choices_text(known)}."
+        return None, f"Unknown profile `{profile}`."
     return profile, None
-
-
-def choices_text(known: list[str]) -> str:
-    return ", ".join(f"`{p}`" for p in (*RESERVED_CHOICES, *[k for k in known if k not in RESERVED_CHOICES]))
 
 
 def bind_child(

@@ -226,69 +226,55 @@ def test_claude_compaction_recovery_branch_awareness_and_resume(store: tuple[Pat
     assert switched.startswith("# Workspace memory - profile `reviewer`")
 
 
-def test_claude_subagent_profile_selection(store: tuple[Path, Path], tmp_path: Path) -> None:
+def test_claude_subagent_memory_types(store: tuple[Path, Path], tmp_path: Path) -> None:
     repo, state = store
     sid = "claude-sess-sub"
     t = Transcript(tmp_path / f"{sid}.jsonl")
     env = _env(repo)
     _turn(t, sid, env, state)
 
-    def pre(prompt: str, tool_use_id: str, **extra: Any) -> dict[str, Any]:
-        return handle_claude_hook(
-            "PreToolUse",
-            {"session_id": sid, "tool_name": "Agent", "tool_use_id": tool_use_id,
-             "tool_input": {"prompt": prompt, "subagent_type": "general-purpose", **extra}},
-            env=env, state_base=state,
-        )
+    def pre(subagent_type: str | None) -> dict[str, Any]:
+        tool_input = {"prompt": "Review the diff", "description": "review"}
+        if subagent_type is not None:
+            tool_input["subagent_type"] = subagent_type
+        return handle_claude_hook("PreToolUse", {"session_id": sid, "tool_name": "Agent", "tool_input": tool_input},
+                                  env=env, state_base=state)
 
-    def start(agent_id: str) -> dict[str, Any]:
-        return handle_claude_hook(
-            "SubagentStart", {"session_id": sid, "agent_id": agent_id, "agent_type": "general-purpose"},
-            env=env, state_base=state,
-        )
+    def start(agent_id: str, agent_type: str) -> dict[str, Any]:
+        return handle_claude_hook("SubagentStart", {"session_id": sid, "agent_id": agent_id, "agent_type": agent_type},
+                                  env=env, state_base=state)
 
     # Other tools pass through untouched.
     assert handle_claude_hook("PreToolUse", {"session_id": sid, "tool_name": "Bash", "tool_input": {}}, env=env, state_base=state) == {}
 
-    # A prompt without the header is denied with the choices.
-    denied = pre("Review the diff", "t0")["hookSpecificOutput"]
-    assert denied["permissionDecision"] == "deny"
-    assert "Memory-Profile: <profile>" in denied["permissionDecisionReason"]
-    for choice in ("`inherit`", "`none`", "`op-dev`", "`reviewer`"):
-        assert choice in denied["permissionDecisionReason"]
-    assert "Unknown profile" in pre("Memory-Profile: nope\nwork", "t0b")["hookSpecificOutput"]["permissionDecisionReason"]
+    # An Agent call without a memory type is denied with the choices.
+    for subagent_type in (None, "general-purpose"):
+        denied = pre(subagent_type)["hookSpecificOutput"]
+        assert denied["permissionDecision"] == "deny"
+        for choice in ("`mem-inherit`", "`mem-none`", "`mem-op-dev`", "`mem-reviewer`"):
+            assert choice in denied["permissionDecisionReason"]
+    # Specialized types keep working (read-only Explore/Plan, the user's own agents) and start without memory.
+    for specialized in ("Explore", "Plan", "my-own-agent"):
+        assert pre(specialized) == {}
+    assert "Unknown profile" in pre("mem-nope")["hookSpecificOutput"]["permissionDecisionReason"]
+    for ok in ("mem-inherit", "mem-none", "mem-reviewer"):
+        assert pre(ok) == {}
 
-    # A child with no recorded choice (e.g. a built-in agent) gets no memory.
-    assert start("agent-unclaimed") == {}
+    # A subagent of a specialized type gets no memory.
+    assert start("agent-builtin", "Explore") == {}
 
-    # `inherit` resolves to the parent's profile; the child is injected at SubagentStart.
-    assert pre("Memory-Profile: inherit\nReview the diff", "t1") == {}
-    ctx = _ctx(start("agent-a"), "SubagentStart")
+    # Each child gets exactly the type it was started as, in any order and in parallel.
+    reviewer = _ctx(start("agent-b", "mem-reviewer"), "SubagentStart")
+    inherited = _ctx(start("agent-a", "mem-inherit"), "SubagentStart")
+    assert reviewer.startswith("# Workspace memory - profile `reviewer`")
+    assert inherited.startswith("# Workspace memory - profile `op-dev`")
     child = child_conversation_id(sid, "agent-a")
-    assert ctx.startswith("# Workspace memory - profile `op-dev`")
-    assert f"--conversation-id {child}" in ctx
+    assert f"--conversation-id {child}" in inherited
     assert load_conv_state("claude", child, base=state)["profile"] == "op-dev"
+    assert start("agent-c", "mem-none") == {}
+    assert load_conv_state("claude", child_conversation_id(sid, "agent-c"), base=state)["profile"] == "none"
 
-    # Parallel launches with the same profile are fine; a different one waits for the next message.
-    assert pre("Memory-Profile: reviewer\nA", "t2") == {}
-    assert pre("Memory-Profile: reviewer\nB", "t3") == {}
-    clash = pre("Memory-Profile: op-dev\nC", "t4")["hookSpecificOutput"]
-    assert clash["permissionDecision"] == "deny" and "separate message" in clash["permissionDecisionReason"]
-    assert _ctx(start("agent-b"), "SubagentStart").startswith("# Workspace memory - profile `reviewer`")
-    assert _ctx(start("agent-c"), "SubagentStart").startswith("# Workspace memory - profile `reviewer`")
-    assert pre("Memory-Profile: op-dev\nC", "t4") == {}
-
-    # A launch that failed before its subagent started is dropped, so it never reaches a later child.
-    handle_claude_hook("PostToolUseFailure", {"session_id": sid, "tool_name": "Agent", "tool_use_id": "t4",
-                                              "tool_input": {}}, env=env, state_base=state)
-    assert start("agent-d") == {}
-
-    # `none` binds the child to no memory at all.
-    assert pre("Memory-Profile: none\nD", "t5") == {}
-    assert start("agent-e") == {}
-    assert load_conv_state("claude", child_conversation_id(sid, "agent-e"), base=state)["profile"] == "none"
-
-    # Subagent prompts never touch the parent's own injection chain.
+    # Subagents never touch the parent's own injection chain.
     assert _turn(t, sid, env, state) == {}
 
 
@@ -299,7 +285,7 @@ def test_claude_plugin_is_pinned_and_inert_without_flag(tmp_path: Path) -> None:
     fake_mem.chmod(0o755)
     files = claude_plugin_files(mem_bin=str(fake_mem))
     hooks = json.loads(files["hooks/hooks.json"])["hooks"]
-    assert set(hooks) == {"UserPromptSubmit", "SessionStart", "PreToolUse", "SubagentStart", "PostToolUse", "PostToolUseFailure"}
+    assert set(hooks) == {"UserPromptSubmit", "SessionStart", "PreToolUse", "SubagentStart"}
     assert hooks["SessionStart"][0]["matcher"] == "compact"
     assert hooks["PreToolUse"][0]["matcher"] == "Agent|Task"
 
@@ -316,11 +302,10 @@ def test_claude_plugin_is_pinned_and_inert_without_flag(tmp_path: Path) -> None:
     assert json.loads((d1 / ".claude-plugin" / "plugin.json").read_text())["name"] == "mem-v4"
 
 
-def test_mclaude_launches_with_hooks_and_allows_resume(
-    store: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
+def test_mclaude_launches_with_hooks_memory_types_and_resume(
+    store: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     repo, state = store
-    monkeypatch.delenv("MEM_CLAUDE_NO_HOOKS", raising=False)
     monkeypatch.delenv("MEM_FROZEN_MANIFEST", raising=False)
     monkeypatch.setenv("MEM_CLAUDE_BIN", "claude")
     monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", "outer-session")
@@ -334,16 +319,22 @@ def test_mclaude_launches_with_hooks_and_allows_resume(
     with pytest.raises(RuntimeError, match="STOP_EXEC"):
         run_client_launcher("claude", ["--mem-ws", str(repo), "--profile", "op-dev", "--resume", "abc"])
     argv, env = calls[-1]
-    assert argv[:2] == ["claude", "--plugin-dir"] and argv[3:] == ["--resume", "abc"]
+    assert argv[0:2] == ["claude", "--plugin-dir"] and argv[3] == "--agents" and argv[5:] == ["--resume", "abc"]
     assert (Path(argv[2]) / "hooks" / "hooks.json").is_file()
+    agents = json.loads(argv[4])
+    assert {"mem-inherit", "mem-none", "mem-op-dev", "mem-reviewer", "mem-all-lazy"} <= set(agents)
+    assert agents["mem-reviewer"]["model"] == "inherit" and agents["mem-reviewer"]["prompt"]
+    assert "BASE_STATIC_SENTINEL" not in argv[4]  # the memory itself never goes into a prompt
     assert env["MEM_CLAUDE_HOOKS"] == "1" and env["MEM_EXPLICIT_PROFILE"] == "1"
     assert env["MEM_CLIENT"] == "claude" and env["MEM_PROFILE"] == "op-dev"
     assert "CLAUDE_CODE_SESSION_ID" not in env
 
-    # File-backed fallback keeps its old limits.
-    monkeypatch.setenv("MEM_CLAUDE_NO_HOOKS", "1")
-    with pytest.raises(Exception, match="resume"):
-        run_client_launcher("claude", ["--mem-ws", str(repo), "--profile", "op-dev", "--resume", "abc"])
+    # A user's own --agents (inline or file) is merged in, theirs winning on a clash.
+    mine = tmp_path / "agents.json"
+    mine.write_text(json.dumps({"mem-none": {"description": "mine", "prompt": "p"}, "helper": {"description": "h", "prompt": "p"}}))
     with pytest.raises(RuntimeError, match="STOP_EXEC"):
-        run_client_launcher("claude", ["--mem-ws", str(repo), "--profile", "op-dev", "-p", "hi"])
-    assert calls[-1][0][1] == "--append-system-prompt-file"
+        run_client_launcher("claude", ["--mem-ws", str(repo), "--profile", "op-dev", "--agents", str(mine), "-p", "hi"])
+    argv2, _ = calls[-1]
+    merged = json.loads(argv2[4])
+    assert merged["mem-none"]["description"] == "mine" and "helper" in merged and "mem-reviewer" in merged
+    assert argv2[5:] == ["-p", "hi"]

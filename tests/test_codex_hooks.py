@@ -23,7 +23,7 @@ from mem.drivers.codex_hooks import (
     handle_codex_hook,
     install_codex_hooks,
 )
-from mem.drivers.launcher import _is_passthrough_utility, _prepare_codex_profile_file, run_client_launcher
+from mem.drivers.launcher import _is_passthrough_utility, run_client_launcher
 from mem.drivers.shared import execute_get
 from mem.engine.sync import publish_bindings
 from mem.store.loader import active_frozen_manifest
@@ -572,7 +572,6 @@ def test_mcodex_launcher_hooks_frozen_guards_and_utilities(tmp_path: Path, monke
     state = tmp_path / "state"
     monkeypatch.setenv("MEM_STATE_DIR", str(state))
     monkeypatch.delenv("MEM_FROZEN_MANIFEST", raising=False)
-    monkeypatch.delenv("MEM_CODEX_NO_HOOKS", raising=False)
     repo = _setup_store(tmp_path / "repo", "demo", state)
     codex_home = tmp_path / "codex_home"
     codex_home.mkdir()
@@ -585,12 +584,6 @@ def test_mcodex_launcher_hooks_frozen_guards_and_utilities(tmp_path: Path, monke
     assert _is_passthrough_utility("codex", ["migrate-nfs-db"]) is True
     with pytest.raises(FrozenPolicyError, match="MEM_FROZEN_MANIFEST"):
         run_client_launcher("codex", ["--frozen-manifest", "/tmp/x.json"])
-
-    # P0-3: Frozen profile file NEVER merges ambient developer_instructions!
-    frz_prof = _prepare_codex_profile_file("FROZEN_ONLY_BODY", {"CODEX_HOME": str(codex_home)}, frozen_mode=True)
-    parsed_frz = tomllib.loads((codex_home / f"{frz_prof}.config.toml").read_text(encoding="utf-8"))
-    assert "FROZEN_ONLY_BODY" in parsed_frz["developer_instructions"]
-    assert "AMBIENT_RULE" not in parsed_frz["developer_instructions"]
 
     exec_calls: list[tuple[str, list[str], dict[str, str]]] = []
 
@@ -610,7 +603,9 @@ def test_mcodex_launcher_hooks_frozen_guards_and_utilities(tmp_path: Path, monke
             ["--mem-ws", str(repo), "--profile", "op-dev", "--", "--profile", "personal", "exec", "hi"],
         )
     _, argv1, env1 = exec_calls[0]
-    assert argv1 == ["codex", "--profile", "personal", "exec", "hi"]
+    assert argv1[0] == "codex" and argv1[-4:] == ["--profile", "personal", "exec", "hi"]
+    roles = [argv1[i + 1].split("=", 1)[0] for i in range(1, len(argv1) - 4, 2) if argv1[i] == "-c"]
+    assert {"agents.mem-inherit.description", "agents.mem-none.description", "agents.mem-op-dev.description"} <= set(roles)
     assert env1["MEM_CODEX_HOOKS"] == "1"
     assert env1["MEM_EXPLICIT_PROFILE"] == "1"
     assert "ANTIGRAVITY_CONVERSATION_ID" not in env1

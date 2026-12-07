@@ -1,4 +1,4 @@
-"""Tests for parent-selected memory of native Codex subagents (`spawn_agent` -> `SubagentStart`)."""
+"""Tests for parent-selected memory of native Codex subagents (memory roles: `spawn_agent` `agent_type`)."""
 
 from __future__ import annotations
 
@@ -8,7 +8,7 @@ from typing import Any
 
 import pytest
 
-from mem.drivers.codex_hooks import handle_codex_hook
+from mem.drivers.codex_hooks import codex_memory_role_overrides, handle_codex_hook
 from mem.engine.sync import publish_bindings
 from mem.store.runtime import load_conv_state
 
@@ -71,9 +71,12 @@ def env_and_root(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[dict[
     return env, root_rollout, state
 
 
-def _spawn(env: dict[str, str], state: Path, task_name: str, *, agent_id: str | None = None) -> dict[str, Any]:
-    payload: dict[str, Any] = {"session_id": ROOT, "tool_name": "collaborationspawn_agent",
-                               "tool_input": {"task_name": task_name, "message": "gAAAAAB-encrypted"}}
+def _spawn(env: dict[str, str], state: Path, agent_type: str | None, *, agent_id: str | None = None,
+           fork_turns: str = "none") -> dict[str, Any]:
+    tool_input: dict[str, Any] = {"task_name": "t", "fork_turns": fork_turns, "message": "gAAAAAB-encrypted"}
+    if agent_type is not None:
+        tool_input["agent_type"] = agent_type
+    payload: dict[str, Any] = {"session_id": ROOT, "tool_name": "collaborationspawn_agent", "tool_input": tool_input}
     if agent_id:
         payload["agent_id"] = agent_id
     return handle_codex_hook("PreToolUse", payload, env=env, state_base=state)
@@ -91,33 +94,48 @@ def _child(tmp_path: Path, root_rollout: Path, thread_id: str, agent_path: str, 
     return p
 
 
-def _start(env: dict[str, str], state: Path, thread_id: str, rollout: Path) -> dict[str, Any]:
+def _start(env: dict[str, str], state: Path, thread_id: str, rollout: Path, agent_type: str) -> dict[str, Any]:
     return handle_codex_hook(
         "SubagentStart",
-        {"session_id": ROOT, "agent_id": thread_id, "agent_type": "default", "transcript_path": str(rollout)},
+        {"session_id": ROOT, "agent_id": thread_id, "agent_type": agent_type, "transcript_path": str(rollout)},
         env=env, state_base=state,
     )
 
 
-def test_spawn_requires_a_profile_in_task_name(env_and_root: tuple[dict[str, str], Path, Path]) -> None:
+def test_role_overrides_register_every_choice() -> None:
+    args = codex_memory_role_overrides([("all-lazy", "All entries on-demand"), ("none", "No memory"), ("demo:op-dev", "Op")])
+    keys = [a.split("=", 1)[0] for a in args[1::2]]
+    assert args[0::2] == ["-c"] * len(keys)
+    assert keys == [
+        "agents.mem-inherit.description",
+        "agents.mem-all-lazy.description",
+        "agents.mem-none.description",
+        "agents.mem-demo:op-dev.description",
+    ]
+    assert all(json.loads(a.split("=", 1)[1]).startswith("General-purpose subagent") for a in args[1::2])
+
+
+def test_spawn_requires_a_memory_role(env_and_root: tuple[dict[str, str], Path, Path]) -> None:
     env, _, state = env_and_root
-    deny = _spawn(env, state, "review_api")["hookSpecificOutput"]
-    assert deny["permissionDecision"] == "deny"
-    reason = deny["permissionDecisionReason"]
-    for option in ("`__mem_inherit`", "`__mem_none`", "`__mem_op_dev` (`op-dev`)", "`__mem_code_review` (`code-review`)"):
-        assert option in reason
-    assert "fork_turns" in reason
-    assert "Unknown profile" in _spawn(env, state, "review_api__mem_nope")["hookSpecificOutput"]["permissionDecisionReason"]
+    for agent_type in (None, "default", "explorer", "worker"):
+        deny = _spawn(env, state, agent_type)["hookSpecificOutput"]
+        assert deny["permissionDecision"] == "deny"
+        for role in ("`mem-inherit`", "`mem-none`", "`mem-op-dev`", "`mem-code-review`"):
+            assert role in deny["permissionDecisionReason"]
+        assert "fork_turns" in deny["permissionDecisionReason"]
+    assert "Unknown profile" in _spawn(env, state, "mem-nope")["hookSpecificOutput"]["permissionDecisionReason"]
+    assert _spawn(env, state, "my-reviewer") == {}  # a role the user defined: allowed, starts without memory
+    assert _spawn(env, state, "mem-code-review") == {}
+    assert _spawn(env, state, "mem-inherit", fork_turns="all") == {}
     assert handle_codex_hook("PreToolUse", {"session_id": ROOT, "tool_name": "exec_command", "tool_input": {}},
                              env=env, state_base=state) == {}
 
 
 def test_subagent_gets_the_chosen_profile(env_and_root: tuple[dict[str, str], Path, Path], tmp_path: Path) -> None:
     env, root_rollout, state = env_and_root
-    assert _spawn(env, state, "review_api__mem_code_review") == {}
     child = "019a0000-0000-7000-8000-0000000000c1"
-    rollout = _child(tmp_path, root_rollout, child, "/root/review_api__mem_code_review", fork=False)
-    ctx = _start(env, state, child, rollout)["hookSpecificOutput"]
+    rollout = _child(tmp_path, root_rollout, child, "/root/review", fork=False)
+    ctx = _start(env, state, child, rollout, "mem-code-review")["hookSpecificOutput"]
     assert ctx["hookEventName"] == "SubagentStart"
     text = ctx["additionalContext"]
     assert text.startswith("# Workspace memory - profile `code-review`")
@@ -125,8 +143,10 @@ def test_subagent_gets_the_chosen_profile(env_and_root: tuple[dict[str, str], Pa
     cst = load_conv_state("codex", child, base=state)
     assert cst["profile"] == "code-review" and cst["parent_conversation_id"] == ROOT
 
-    # The choice is consumed: a second start of the same name gets nothing.
-    assert _start(env, state, "019a0000-0000-7000-8000-0000000000c2", rollout) == {}
+    # A child of any other type gets nothing and no state.
+    other = "019a0000-0000-7000-8000-0000000000c2"
+    assert _start(env, state, other, _child(tmp_path, root_rollout, other, "/root/x", fork=False), "default") == {}
+    assert load_conv_state("codex", other, base=state) == {}
 
     # The child's own later hooks run against the child's conversation, never the parent's chain.
     _line(rollout, _dev(text))
@@ -139,36 +159,32 @@ def test_subagent_gets_the_chosen_profile(env_and_root: tuple[dict[str, str], Pa
 
 def test_forked_child_inheriting_profile_gets_no_duplicate(env_and_root: tuple[dict[str, str], Path, Path], tmp_path: Path) -> None:
     env, root_rollout, state = env_and_root
-    assert _spawn(env, state, "fix_tests__mem_inherit") == {}
     child = "019a0000-0000-7000-8000-0000000000f1"
-    rollout = _child(tmp_path, root_rollout, child, "/root/fix_tests__mem_inherit", fork=True)
-    assert _start(env, state, child, rollout) == {}
+    rollout = _child(tmp_path, root_rollout, child, "/root/fix_tests", fork=True)
+    assert _start(env, state, child, rollout, "mem-inherit") == {}
     assert load_conv_state("codex", child, base=state)["profile"] == "op-dev"
 
     # Without the parent's history (fork_turns="none") the same choice injects in full.
-    assert _spawn(env, state, "fix_more__mem_inherit") == {}
     child2 = "019a0000-0000-7000-8000-0000000000f2"
-    rollout2 = _child(tmp_path, root_rollout, child2, "/root/fix_more__mem_inherit", fork=False)
-    assert "BASE_STATIC_SENTINEL" in _start(env, state, child2, rollout2)["hookSpecificOutput"]["additionalContext"]
+    rollout2 = _child(tmp_path, root_rollout, child2, "/root/fix_more", fork=False)
+    assert "BASE_STATIC_SENTINEL" in _start(env, state, child2, rollout2, "mem-inherit")["hookSpecificOutput"]["additionalContext"]
 
 
 def test_none_and_nested_spawns(env_and_root: tuple[dict[str, str], Path, Path], tmp_path: Path) -> None:
     env, root_rollout, state = env_and_root
-    assert _spawn(env, state, "scratch__mem_none") == {}
     child = "019a0000-0000-7000-8000-0000000000a1"
-    rollout = _child(tmp_path, root_rollout, child, "/root/scratch__mem_none", fork=False)
-    assert _start(env, state, child, rollout) == {}
+    rollout = _child(tmp_path, root_rollout, child, "/root/scratch", fork=False)
+    assert _start(env, state, child, rollout, "mem-none") == {}
     assert load_conv_state("codex", child, base=state)["profile"] == "none"
-    # A child without memory stays inert for its own prompts.
     assert handle_codex_hook("UserPromptSubmit", {"session_id": ROOT, "agent_id": child, "transcript_path": str(rollout)},
                              env=env, state_base=state) == {}
 
-    # A grandchild spawned by a `none` child inherits `none`; one spawned with an explicit profile gets it.
-    assert _spawn(env, state, "deeper__mem_inherit", agent_id=child) == {}
+    # A grandchild of a `none` child that inherits gets `none`; one given an explicit profile gets it.
+    assert _spawn(env, state, "mem-inherit", agent_id=child) == {}
     gc = "019a0000-0000-7000-8000-0000000000a2"
-    gc_rollout = _child(tmp_path, root_rollout, gc, "/root/scratch__mem_none/deeper__mem_inherit", parent=child, fork=False)
-    assert _start(env, state, gc, gc_rollout) == {}
-    assert _spawn(env, state, "reviewer__mem_code_review", agent_id=child) == {}
+    assert _start(env, state, gc, _child(tmp_path, root_rollout, gc, "/root/scratch/deeper", parent=child, fork=False),
+                  "mem-inherit") == {}
+    assert load_conv_state("codex", gc, base=state)["profile"] == "none"
     gc2 = "019a0000-0000-7000-8000-0000000000a3"
-    gc2_rollout = _child(tmp_path, root_rollout, gc2, "/root/scratch__mem_none/reviewer__mem_code_review", parent=child, fork=False)
-    assert "REVIEW_SENTINEL" in _start(env, state, gc2, gc2_rollout)["hookSpecificOutput"]["additionalContext"]
+    gc2_rollout = _child(tmp_path, root_rollout, gc2, "/root/scratch/reviewer", parent=child, fork=False)
+    assert "REVIEW_SENTINEL" in _start(env, state, gc2, gc2_rollout, "mem-code-review")["hookSpecificOutput"]["additionalContext"]

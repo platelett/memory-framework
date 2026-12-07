@@ -1,18 +1,14 @@
 """Native Claude Code hook driver: the `magy`/`mcodex` session engine for `mclaude`.
 
-Events (registered by the plugin `mclaude` passes with `--plugin-dir`; inert unless `MEM_CLAUDE_HOOKS=1`):
+`mclaude` starts Claude Code with a session-only plugin (`--plugin-dir`, hooks inert unless `MEM_CLAUDE_HOOKS=1`) and
+one session-only subagent type per memory choice (`--agents`: `mem-inherit`, `mem-none`, `mem-<profile>`).
 - `UserPromptSubmit`: Full on turn 1 / after compaction / explicit switch, compact Delta on external `mem publish`,
   nothing otherwise, delivered as `additionalContext`.
 - `SessionStart` (`compact`): immediate Full re-injection after `/compact` or auto-compaction.
-- `PreToolUse` (`Agent`): the subagent `prompt` must start with `Memory-Profile: <profile>` (`inherit`, `none`, or a
-  store profile), else the call is denied with the reason.
-- `SubagentStart`: binds the child to the chosen profile and injects it as `additionalContext`.
-- `PostToolUse` / `PostToolUseFailure` (`Agent`): drops a choice whose subagent never started (background launches
-  are left to expire after `PENDING_TTL_SECONDS`).
-
-Claude Code's `SubagentStart` carries neither the prompt nor the tool call ID, and the child's transcript is written
-only after the hook returns, so choices are matched to children in launch order. To keep that exact, a launch whose
-profile differs from one still waiting to start is denied with a request to launch it in a separate message.
+- `PreToolUse` (`Agent`): a call with no `subagent_type` or `general-purpose` is denied with the `mem-*` choices;
+  specialized types (`Explore`, `Plan`, the user's own agents) pass and start without memory.
+- `SubagentStart`: Claude Code names the started type (`agent_type`), so the child is bound exactly to that profile
+  and gets it as `additionalContext`.
 """
 
 from __future__ import annotations
@@ -20,30 +16,36 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-import time
 from pathlib import Path
 from typing import Any
 
 from mem.core.errors import FrozenPolicyError, MemError
 from mem.store.io import atomic_write_text
 from mem.store.loader import active_frozen_manifest
-from mem.store.runtime import load_conv_state, save_conv_state, state_lock, state_root
+from mem.store.runtime import load_conv_state, state_root
 
 from .codex_hooks import resolve_mem_executable
 from .session_engine import MEM_HEADER_RE, evaluate_prompt_injection
 from .subagents import (
     available_profiles,
     bind_child,
-    choices_text,
+    choice_from_role,
+    generic_spawn_problem,
+    memory_role_catalog,
+    memory_roles_text,
     own_profile,
-    profile_from_prompt,
     resolve_choice,
 )
 
-CLAUDE_HOOK_EVENTS = ("UserPromptSubmit", "SessionStart", "PreToolUse", "PostToolUse", "PostToolUseFailure", "SubagentStart")
+CLAUDE_HOOK_EVENTS = ("UserPromptSubmit", "SessionStart", "PreToolUse", "SubagentStart")
 AGENT_TOOL_NAMES = ("Agent", "Task")
 AGENT_TOOL_MATCHER = "Agent|Task"
-PENDING_TTL_SECONDS = 60.0
+GENERIC_AGENT_TYPES = ("general-purpose",)
+MEMORY_AGENT_PROMPT = (
+    "You are a subagent: another agent delegated a task to you. Use your tools to complete it fully rather than "
+    "describing a plan, and stay within the task. Your final message is all the delegating agent receives, so end "
+    "with a concise report of what you did and found, including anything left undone."
+)
 _INJECTING_EVENTS = ("UserPromptSubmit", "SessionStart", "SubagentStart")
 
 
@@ -78,8 +80,6 @@ def claude_plugin_files(*, mem_bin: str | None = None) -> dict[str, str]:
             "SessionStart": group("SessionStart", "compact"),
             "PreToolUse": group("PreToolUse", AGENT_TOOL_MATCHER, 60),
             "SubagentStart": group("SubagentStart"),
-            "PostToolUse": group("PostToolUse", AGENT_TOOL_MATCHER, 30),
-            "PostToolUseFailure": group("PostToolUseFailure", AGENT_TOOL_MATCHER, 30),
         }
     }
     manifest = {
@@ -105,6 +105,14 @@ def prepare_claude_plugin_dir(*, mem_bin: str | None = None, base: Path | None =
         p.parent.mkdir(parents=True, exist_ok=True)
         atomic_write_text(p, text, mode=0o644)
     return root
+
+
+def claude_memory_agents(summaries: list[tuple[str, str]]) -> dict[str, dict[str, str]]:
+    """Session-only subagent types (`--agents`), one per memory choice; the memory itself arrives at `SubagentStart`."""
+    return {
+        role: {"description": desc, "prompt": MEMORY_AGENT_PROMPT, "model": "inherit"}
+        for role, desc in memory_role_catalog(summaries)
+    }
 
 
 def _read_claude_transcript_state(payload: dict[str, Any]) -> tuple[str | None, str | None, set[str], int, bool]:
@@ -205,13 +213,6 @@ def _deny(reason: str) -> dict[str, Any]:
     }
 
 
-def _live_pending(cstate: dict[str, Any], now: float) -> list[dict[str, Any]]:
-    queue = cstate.get("pending_subagents")
-    if not isinstance(queue, list):
-        return []
-    return [p for p in queue if isinstance(p, dict) and now - float(p.get("ts") or 0) <= PENDING_TTL_SECONDS]
-
-
 def handle_claude_hook(
     event: str,
     payload: dict[str, Any],
@@ -247,86 +248,50 @@ def handle_claude_hook(
             return {}
         tool_input = payload.get("tool_input") if isinstance(payload.get("tool_input"), dict) else {}
         fz = frozen()
-        default_profile = (e.get("MEM_PROFILE") or "").strip() or (fz.profile if fz else "all-lazy")
         spawner = child_conversation_id(session_id, agent_id) if agent_id else session_id
         spawner_state = load_conv_state("claude", spawner, state_base)
         known = available_profiles(spawner_state, workspace=workspace, frozen=fz, state_base=state_base)
-        chosen = profile_from_prompt(str(tool_input.get("prompt") or ""))
-        if chosen is None:
+        subagent_type = str(tool_input.get("subagent_type") or "").strip()
+        choice = choice_from_role(subagent_type)
+        if choice is None:
+            problem = generic_spawn_problem(subagent_type, GENERIC_AGENT_TYPES, field="subagent_type")
+            if problem is None:
+                return {}  # a specialized type (Explore, Plan, the user's own agents): starts without memory
             return _deny(
-                "the Agent `prompt` must start with a line `Memory-Profile: <profile>` naming the memory this "
-                f"subagent gets. Choose one of: {choices_text(known)}."
+                f"{problem} Set `subagent_type` to the memory this subagent gets: {memory_roles_text(known)}. "
+                "Specialized types (e.g. `Explore`, `Plan`) stay available and start without workspace memory."
             )
-        profile, reason = resolve_choice(
-            chosen,
+        default_profile = (e.get("MEM_PROFILE") or "").strip() or (fz.profile if fz else "all-lazy")
+        _, reason = resolve_choice(
+            choice,
             own=own_profile(spawner_state, is_root=not agent_id, default_profile=default_profile),
             known=known,
             frozen=fz,
         )
-        if profile is None:
-            return _deny(str(reason))
-        now = time.time()
-        with state_lock(f"claude_conv:{session_id}", base=state_base):
-            root_state = load_conv_state("claude", session_id, state_base)
-            queue = _live_pending(root_state, now)
-            waiting = sorted({str(p.get("profile")) for p in queue} - {profile})
-            if waiting:
-                return _deny(
-                    f"a subagent with Memory-Profile `{waiting[0]}` is still starting, and Claude Code does not say "
-                    "which start belongs to which call. Launch this one in a separate message."
-                )
-            queue.append(
-                {
-                    "tool_use_id": str(payload.get("tool_use_id") or ""),
-                    "profile": profile,
-                    "workspace": str(spawner_state.get("workspace") or workspace or "") or None,
-                    "parent": spawner,
-                    "ts": now,
-                }
-            )
-            root_state["pending_subagents"] = queue[-32:]
-            save_conv_state("claude", session_id, root_state, state_base)
-        return {}
-
-    if event in ("PostToolUse", "PostToolUseFailure"):
-        tool_use_id = str(payload.get("tool_use_id") or "")
-        if str(payload.get("tool_name") or "") not in AGENT_TOOL_NAMES or not tool_use_id:
-            return {}
-        tool_input = payload.get("tool_input") if isinstance(payload.get("tool_input"), dict) else {}
-        if event == "PostToolUse" and tool_input.get("run_in_background"):
-            # A background launch may return before its subagent starts; its choice expires on its own.
-            return {}
-        with state_lock(f"claude_conv:{session_id}", base=state_base):
-            root_state = load_conv_state("claude", session_id, state_base)
-            queue = root_state.get("pending_subagents")
-            if isinstance(queue, list):
-                kept = [p for p in queue if not (isinstance(p, dict) and p.get("tool_use_id") == tool_use_id)]
-                if len(kept) != len(queue):
-                    root_state["pending_subagents"] = kept
-                    save_conv_state("claude", session_id, root_state, state_base)
-        return {}
+        return _deny(f"{reason} Choose one of: {memory_roles_text(known)}.") if reason else {}
 
     if event == "SubagentStart":
-        if not agent_id:
-            return {}
-        now = time.time()
-        with state_lock(f"claude_conv:{session_id}", base=state_base):
-            root_state = load_conv_state("claude", session_id, state_base)
-            queue = _live_pending(root_state, now)
-            choice = queue.pop(0) if queue else None
-            if choice is not None or root_state.get("pending_subagents"):
-                root_state["pending_subagents"] = queue
-                save_conv_state("claude", session_id, root_state, state_base)
-        if choice is None:
+        choice = choice_from_role(str(payload.get("agent_type") or "").strip())
+        if not agent_id or choice is None:
             return {}
         fz = frozen()
+        root_state = load_conv_state("claude", session_id, state_base)
+        default_profile = (e.get("MEM_PROFILE") or "").strip() or (fz.profile if fz else "all-lazy")
+        profile, reason = resolve_choice(
+            choice,
+            own=own_profile(root_state, is_root=True, default_profile=default_profile),
+            known=[],
+            frozen=fz,
+        )
+        if profile is None:
+            raise FrozenPolicyError(f"Memory Framework v4: {reason}")
         child = child_conversation_id(session_id, agent_id)
         bind_child(
             "claude",
             child,
-            profile=str(choice["profile"]),
-            workspace=choice.get("workspace"),
-            parent_conv=str(choice.get("parent") or session_id),
+            profile=profile,
+            workspace=str(root_state.get("workspace") or workspace or "") or None,
+            parent_conv=session_id,
             parent_state=None,
             child_seen_injs=set(),
             child_checkpoints=0,

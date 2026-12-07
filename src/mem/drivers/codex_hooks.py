@@ -19,7 +19,7 @@ from typing import Any
 from mem.core.errors import FrozenPolicyError, MemError
 from mem.store.io import atomic_write_json, atomic_write_text
 from mem.store.loader import active_frozen_manifest
-from mem.store.runtime import codex_home_lock, load_conv_state, save_conv_state, state_lock, state_root
+from mem.store.runtime import codex_home_lock, load_conv_state, state_lock, state_root
 
 from .session_engine import (
     MEM_HEADER_RE,
@@ -27,9 +27,12 @@ from .session_engine import (
     mark_compacted_pending,
 )
 from .subagents import (
-    RESERVED_CHOICES,
     available_profiles,
     bind_child,
+    choice_from_role,
+    generic_spawn_problem,
+    memory_role_catalog,
+    memory_roles_text,
     load_parent_state,
     own_profile,
     resolve_choice,
@@ -81,10 +84,9 @@ _PINNED_CMD_RE = re.compile(
     r"""^/bin/sh -c 'if \[ "\$\{MEM_CODEX_HOOKS:-\}" = "1" \]; then exec "[^']+" hook codex (UserPromptSubmit|SessionStart|PostCompact|PreToolUse|SubagentStart); else PATH=/usr/bin:/bin cat >/dev/null; printf "%s\\n" "\{\}"; fi'$"""
 )
 
-# `spawn_agent`'s `message` reaches hooks encrypted, so the parent names the child's memory in `task_name`.
-TASK_PROFILE_MARK = "__mem_"
-_TASK_SUFFIX_RE = re.compile(r"^[a-z0-9_]+$")
-CODEX_PENDING_TTL_SECONDS = 600.0
+# Memory choices are `spawn_agent` roles (`agent_type`), see `subagents.py`; the `message` reaches hooks encrypted.
+# Codex's built-in roles add only usage guidance for the parent (no config of their own), so they count as generic.
+GENERIC_ROLES = ("default", "explorer", "worker")
 
 
 class CodexHooksUnsupportedError(MemError):
@@ -395,46 +397,27 @@ def handle_codex_hook(
     return {}
 
 
-def task_suffix(profile: str) -> str:
-    """How a profile ID is written at the end of a `spawn_agent` `task_name` (`all-lazy` -> `all_lazy`)."""
-    return re.sub(r"[^a-z0-9]", "_", profile)
-
-
-def _task_choice(task_name: str, known: list[str]) -> tuple[str | None, str | None]:
-    """Read the profile named by a `task_name` ending in `__mem_<profile>`: `(choice, None)`, `(None, reason)`,
-    or `(None, None)` when no choice was made."""
-    head, sep, suffix = task_name.rpartition(TASK_PROFILE_MARK)
-    if not sep or not head or not _TASK_SUFFIX_RE.match(suffix):
-        return None, None
-    candidates = [*RESERVED_CHOICES, *[k for k in known if k not in RESERVED_CHOICES]]
-    if suffix in candidates:
-        return suffix, None
-    matches = sorted({p for p in candidates if task_suffix(p) == suffix})
-    if len(matches) == 1:
-        return matches[0], None
-    if len(matches) > 1:
-        return None, f"`{TASK_PROFILE_MARK}{suffix}` matches several profiles ({', '.join(matches)}); rename one of them."
-    if not known:
-        return suffix, None
-    return None, f"Unknown profile `{suffix}`."
+def codex_memory_role_overrides(summaries: list[tuple[str, str]]) -> list[str]:
+    """`-c agents.<role>.description=...` overrides registering one `spawn_agent` role per memory choice."""
+    args: list[str] = []
+    for role, desc in memory_role_catalog(summaries):
+        desc += ' With fork_turns="all" it also sees your history and memory.'
+        args += ["-c", f"agents.{role}.description={json.dumps(desc)}"]
+    return args
 
 
 def _spawn_deny(reason: str, known: list[str]) -> dict[str, Any]:
-    options = ", ".join(
-        f"`{TASK_PROFILE_MARK}{task_suffix(p)}`" + (f" (`{p}`)" if task_suffix(p) != p else "")
-        for p in (*RESERVED_CHOICES, *[k for k in known if k not in RESERVED_CHOICES])
-    )
-    text = (
-        f"Memory Framework v4: {reason} Name the memory this subagent gets by ending `task_name` with one of: "
-        f"{options}; e.g. `review_api{TASK_PROFILE_MARK}inherit`. With the default fork_turns=\"all\" the child "
-        "also sees your conversation, including your own memory; pass fork_turns=\"none\" for a child that "
-        "sees only the chosen profile."
-    )
+    roles = memory_roles_text(known)
     return {
         "hookSpecificOutput": {
             "hookEventName": "PreToolUse",
             "permissionDecision": "deny",
-            "permissionDecisionReason": text,
+            "permissionDecisionReason": (
+                f"Memory Framework v4: {reason} Set `agent_type` to the memory role this subagent gets: {roles}. "
+                "With fork_turns=\"all\" (the default) the child also sees your history, including your own memory; "
+                "pass fork_turns=\"none\" for a child that sees only its chosen memory. Roles you defined yourself "
+                "stay available and start without workspace memory."
+            ),
         }
     }
 
@@ -457,44 +440,28 @@ def _handle_spawn(
     state_base: Path | None,
     frozen_override: Any | None,
 ) -> dict[str, Any]:
-    """`PreToolUse` on `spawn_agent`: require and record the parent's memory choice for the new child."""
+    """`PreToolUse` on `spawn_agent`: a generic spawn must pick a memory role (`agent_type = "mem-<profile>"`)."""
     if not str(payload.get("tool_name") or "").endswith("spawn_agent"):
         return {}
     tool_input = payload.get("tool_input") if isinstance(payload.get("tool_input"), dict) else {}
-    task_name = str(tool_input.get("task_name") or "").strip()
+    agent_type = str(tool_input.get("agent_type") or "").strip()
     fz = _frozen_for(env, frozen_override)
     workspace = (env.get("MEM_WORKSPACE") or "").strip() or None
-    default_profile = (env.get("MEM_PROFILE") or "").strip() or (fz.profile if fz else "all-lazy")
     spawner_state = load_conv_state("codex", spawner, state_base)
     known = available_profiles(spawner_state, workspace=workspace, frozen=fz, state_base=state_base)
-    chosen, reason = _task_choice(task_name, known)
-    if chosen is None:
-        return _spawn_deny(reason or f"`task_name` `{task_name}` names no memory profile.", known)
-    profile, reason = resolve_choice(
-        chosen,
+    choice = choice_from_role(agent_type)
+    if choice is None:
+        problem = generic_spawn_problem(agent_type, GENERIC_ROLES, field="agent_type")
+        # A role the user defined (own config, model or sandbox) passes and starts without memory.
+        return {} if problem is None else _spawn_deny(problem, known)
+    default_profile = (env.get("MEM_PROFILE") or "").strip() or (fz.profile if fz else "all-lazy")
+    _, reason = resolve_choice(
+        choice,
         own=own_profile(spawner_state, is_root=is_root, default_profile=default_profile),
         known=known,
         frozen=fz,
     )
-    if profile is None:
-        return _spawn_deny(str(reason), known)
-    now = time.time()
-    with state_lock(f"codex_conv:{spawner}", base=state_base):
-        st = load_conv_state("codex", spawner, state_base)
-        pending = st.get("pending_spawns") if isinstance(st.get("pending_spawns"), dict) else {}
-        pending = {
-            k: v for k, v in pending.items()
-            if isinstance(v, dict) and now - float(v.get("ts") or 0) <= CODEX_PENDING_TTL_SECONDS
-        }
-        pending.pop(task_name, None)
-        pending[task_name] = {
-            "profile": profile,
-            "workspace": str(st.get("workspace") or workspace or "") or None,
-            "ts": now,
-        }
-        st["pending_spawns"] = dict(list(pending.items())[-32:])
-        save_conv_state("codex", spawner, st, state_base)
-    return {}
+    return _spawn_deny(str(reason), known) if reason else {}
 
 
 def _thread_meta(transcript_path: Any, thread_id: str) -> dict[str, Any]:
@@ -535,36 +502,36 @@ def _handle_subagent_start(
     state_base: Path | None,
     frozen_override: Any | None,
 ) -> dict[str, Any]:
-    """`SubagentStart`: bind the child to the profile its parent chose and inject it."""
-    if not agent_id:
+    """`SubagentStart`: bind the child to the memory role its parent picked and inject that profile."""
+    choice = choice_from_role(str(payload.get("agent_type") or "").strip())
+    if not agent_id or choice is None:
         return {}
     view = _child_view(payload, agent_id)
     meta = _thread_meta(view.get("transcript_path"), agent_id)
-    spawn = ((meta.get("source") or {}).get("subagent") or {}).get("thread_spawn") if isinstance(meta.get("source"), dict) else None
+    source = meta.get("source") if isinstance(meta.get("source"), dict) else {}
+    spawn = (source.get("subagent") or {}).get("thread_spawn") if isinstance(source.get("subagent"), dict) else None
     spawn = spawn if isinstance(spawn, dict) else {}
-    parent = str(meta.get("parent_thread_id") or spawn.get("parent_thread_id") or "").strip()
-    agent_path = str(meta.get("agent_path") or spawn.get("agent_path") or "").strip()
-    task_name = agent_path.rstrip("/").rsplit("/", 1)[-1]
-    if not parent or not task_name:
-        return {}
-    now = time.time()
-    with state_lock(f"codex_conv:{parent}", base=state_base):
-        pst = load_conv_state("codex", parent, state_base)
-        pending = pst.get("pending_spawns")
-        choice = pending.pop(task_name, None) if isinstance(pending, dict) else None
-        if choice is not None:
-            save_conv_state("codex", parent, pst, state_base)
-    if not isinstance(choice, dict) or now - float(choice.get("ts") or 0) > CODEX_PENDING_TTL_SECONDS:
-        return {}
+    parent = str(meta.get("parent_thread_id") or spawn.get("parent_thread_id") or root_session_id).strip()
     fz = _frozen_for(env, frozen_override)
+    parent_state = load_parent_state("codex", parent, state_base)
+    default_profile = (env.get("MEM_PROFILE") or "").strip() or (fz.profile if fz else "all-lazy")
+    profile, reason = resolve_choice(
+        choice,
+        own=own_profile(parent_state, is_root=(parent == root_session_id), default_profile=default_profile),
+        known=[],
+        frozen=fz,
+    )
+    if profile is None:
+        raise FrozenPolicyError(f"Memory Framework v4: {reason}")
+    workspace = str(parent_state.get("workspace") or env.get("MEM_WORKSPACE") or "").strip() or None
     seen_prof, seen_inj, seen_injs, checkpoints, has_prior_turns = _read_codex_transcript_state(view)
     bind_child(
         "codex",
         agent_id,
-        profile=str(choice["profile"]),
-        workspace=choice.get("workspace"),
+        profile=profile,
+        workspace=workspace,
         parent_conv=parent,
-        parent_state=load_parent_state("codex", parent, state_base),
+        parent_state=parent_state,
         child_seen_injs=seen_injs,
         child_checkpoints=checkpoints,
         frozen=fz,
@@ -1040,7 +1007,7 @@ def install_codex_hooks(
         if isinstance(features_tbl, dict) and features_tbl.get("hooks") is False:
             raise CodexHooksDisabledError(
                 f"Codex hooks are explicitly disabled (`features.hooks = false`) in {cfg_path}; "
-                "enable hooks or run with MEM_CODEX_NO_HOOKS=1."
+                "enable hooks, or run `mcodex --raw` for Codex without memory."
             )
 
         # Validate existing hooks.json shape BEFORE writing (P2-1: never clobber unexpected JSON shapes!)
